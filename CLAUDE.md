@@ -214,6 +214,7 @@ Brand name: **Fengle**. Palette: deep violet (#4B18A6-ish) + turmeric gold
   dish (category + lower(trim(name))), best status wins (orderable > unavailable in range > out_of_area); the returned id is the item row
   routing would use (nearest orderable kitchen, then lowest id). Order: orderable, unavailable in range, out_of_area. Checkout is untouched
   (routing's 7 km ceiling), so an out_of_area id can never be bought.
+- **Admin mark-delivered override** (2026-11-15): `POST /admin/orders/:id/mark-delivered {reason 5-300, cod_amount_collected}` (super_admin+ops) for "customer can't give the OTP"; only from picked_up/on_the_way with a rider. The rider's `markDelivered` and the override both call `completeDelivery` (order.controller.js: delivered_at, COD paid + rider ledger debit, frozen payout, push, dispatch) so they cannot drift; audit columns `orders.delivered_override_*` (mig 62), returned as `delivered_override` on `GET /admin/orders/:id`. NEVER hand-edit order status in the DB (order #44 was, and had to be repaired).
 - **Kitchen new-order alarm** (2026-11-08): every new-order push to a kitchen
   goes through `orderNotifications.newOrderForRestaurant` (loud Android channel
   `new-orders`, one notification per order via a tag). `services/kitchenAlert.service.js`

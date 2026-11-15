@@ -4,7 +4,7 @@ const riderPay = require("../services/riderPay.service");
 const { stripInternalLineFields } = require("../utils/orderPrivacy");
 const wallet = require("../services/wallet.service");
 const { paginationParams } = require("../utils/pagination");
-const { scrubDeliveryOtp } = require("./order.controller");
+const { scrubDeliveryOtp, completeDelivery, codAmountError } = require("./order.controller");
 const { partnerMeetsDocuments } = require("../services/partnerDocuments.service");
 const { notifyLater } = require("../services/push.service");
 const orderPush = require("../services/orderNotifications.service");
@@ -141,7 +141,7 @@ async function getOrder(req, res) {
   const visibleItems = isSupport ? items.map(stripInternalLineFields) : items.map((l) => ({ ...l, vendor_cost: l.vendor_cost == null ? null : Number(l.vendor_cost) }));
   if (isSupport) { delete safeOrder.restaurant_payable; delete safeOrder.payable_estimated; }
 
-  res.json({ order: safeOrder, customer, restaurant, rider, items: visibleItems, wallet_ledger: walletLedger });
+  res.json({ order: safeOrder, customer, restaurant, rider, items: visibleItems, wallet_ledger: walletLedger, delivered_override: await deliveredOverride(id) });
 }
 
 /**
@@ -241,4 +241,43 @@ async function reassignRider(req, res) {
   res.json({ order: scrubDeliveryOtp(await db("orders").where({ id }).first(), "admin") });
 }
 
-module.exports = { listOrders, getOrder, cancelOrder, reassignRider, listOrdersForOwner };
+/**
+ * POST /admin/orders/:id/mark-delivered  body: { reason (5-300 chars), cod_amount_collected? }   super_admin + ops
+ * "Mark delivered (OTP issue)": for when the customer cannot give the rider the delivery code. Runs exactly the rider's markDelivered
+ * transaction (shared completeDelivery: delivered_at, COD paid + rider COD ledger debit, frozen rider payout, delivered push, waiting-order
+ * dispatch) minus the OTP check, and records who/why/when. Only from picked_up / on_the_way with a rider assigned. COD needs
+ * cod_amount_collected equal to grand_total (same 400s as the rider endpoint); online orders ignore it. Never hand-edit order status in the DB.
+ */
+async function markDelivered(req, res) {
+  const { id } = req.params;
+  const { reason, cod_amount_collected } = req.body || {};
+  const cleanReason = typeof reason === "string" ? reason.trim() : "";
+  if (cleanReason.length < 5 || cleanReason.length > 300) {
+    return res.status(400).json({ error: "reason is required (5 to 300 characters)", code: "reason_required" });
+  }
+
+  const order = await db("orders").where({ id }).first();
+  if (!order) return res.status(404).json({ error: "Order not found" });
+  if (!["picked_up", "on_the_way"].includes(order.status)) {
+    return res.status(409).json({ error: `Only an order that is picked up or on the way can be marked delivered (this one is '${order.status}')` });
+  }
+  if (!order.rider_id) return res.status(409).json({ error: "This order has no rider assigned" });
+
+  const codError = codAmountError(order, cod_amount_collected);
+  if (codError) return res.status(400).json({ error: codError });
+
+  await completeDelivery(order, { cod_amount_collected, override: { adminId: req.auth.id, reason: cleanReason } });
+  res.json({ message: "Marked delivered", order: scrubDeliveryOtp(await db("orders").where({ id }).first(), "admin"), delivered_override: await deliveredOverride(id) });
+}
+
+/** { by_admin_id, by_admin_name, reason, at } when an admin forced the delivery, else null. */
+async function deliveredOverride(orderId) {
+  const row = await db("orders")
+    .leftJoin("admins", "admins.id", "orders.delivered_override_by_admin_id")
+    .where("orders.id", orderId)
+    .first("orders.delivered_override_at", "orders.delivered_override_reason", "orders.delivered_override_by_admin_id", "admins.name as admin_name");
+  if (!row || !row.delivered_override_at) return null;
+  return { by_admin_id: row.delivered_override_by_admin_id, by_admin_name: row.admin_name || null, reason: row.delivered_override_reason, at: row.delivered_override_at };
+}
+
+module.exports = { listOrders, getOrder, cancelOrder, reassignRider, markDelivered, listOrdersForOwner };

@@ -27,7 +27,7 @@ router.use(requireAuth(["admin"]));
 // Role matrix (Admin Panel RBAC, 2026-10-05). Every admin GET is open to all roles except
 // customers/export.csv and /admin/admins. Writes:
 //   super_admin - everything
-//   ops         - orders (cancel, reassign), restaurants, riders (status, selfie review), catalog,
+//   ops         - orders (cancel, reassign, mark-delivered override), restaurants, riders (status, selfie review), catalog,
 //                 customer block/unblock; NOT settlement, wallet credit, coupons, CSV export, admin management
 //   support     - POST /orders/:id/cancel only
 // requireRole answers 403 { code: "forbidden_role" }.
@@ -44,6 +44,7 @@ router.get("/orders", adminOrders.listOrders);
 router.get("/orders/:id", adminOrders.getOrder);
 router.post("/orders/:id/cancel", adminOrders.cancelOrder);
 router.post("/orders/:id/reassign-rider", staff, adminOrders.reassignRider);
+router.post("/orders/:id/mark-delivered", staff, adminOrders.markDelivered);
 
 // Riders
 router.get("/riders", adminController.listRiders);

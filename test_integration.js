@@ -1536,6 +1536,7 @@ async function main() {
         ["PATCH", "/admin/admins/999999", { name: "x" }, SUPER],
         ["POST", "/admin/orders/999999/cancel", {}, ALL],
         ["POST", "/admin/orders/999999/reassign-rider", {}, STAFF],
+        ["POST", "/admin/orders/999999/mark-delivered", {}, STAFF],
         ["POST", "/admin/restaurants", {}, STAFF],
         ["PATCH", "/admin/restaurants/999999", {}, STAFF],
         ["POST", "/admin/restaurants/999999/categories", {}, STAFF],
@@ -5965,10 +5966,10 @@ async function main() {
 
       // the IST day rollover, driven through the service with an injected clock
       health.clearCache();
-      const T = Date.UTC(2026, 10, 9, 18, 0, 0); // 23:30 IST on 9 Nov
+      const midnightIst = (Math.floor((Date.now() + 5.5 * 3600000) / 86400000) + 1) * 86400000 - 5.5 * 3600000; // the coming 00:00 IST (relative to today, so the test does not age)
+      const T = midnightIst - 30 * 60000; // 23:30 IST today
       await health.run({ key: "aws.cost_mtd", now: T }); await health.run({ key: "aws.cost_mtd", now: T + 1000 });
       const lim = await health.run({ key: "aws.cost_mtd", now: T + 2000 }).catch((e) => e);
-      const midnightIst = Date.UTC(2026, 10, 9, 18, 30, 0);
       check("rollover: refused at 23:30 IST with next_at exactly 00:00 IST", lim.status === 429 && lim.next_at === new Date(midnightIst).toISOString());
       const okAgain = await health.run({ key: "aws.cost_mtd", now: midnightIst + 1000 }).catch((e) => e);
       check("rollover: allowed again just after 00:00 IST, counter starts again at 1", !okAgain.status && okAgain.checks.find((c) => c.key === "aws.cost_mtd").refresh.used === 1);
@@ -6259,6 +6260,103 @@ async function main() {
       check("the id the list returns for an orderable dish is accepted by the quote (routes to a kitchen)", qOk.status === 200 && qOk.body.clubbable === true);
       check("no lat/lng -> 400 still", (await call(null, "GET", `/categories/${cat}/items`)).status === 400 && (await call(null, "GET", `/categories/${cat}`)).status === 400);
     } finally {
+      await new Promise((resolve) => server.close(resolve));
+    }
+  }
+
+  console.log("\n--- Test 74: Admin 'Mark delivered (OTP issue)' override: POST /admin/orders/:id/mark-delivered (shared completeDelivery, audit, roles) ---");
+  {
+    const http = require("http");
+    const bcrypt = require("bcrypt");
+    const { signToken } = require("./src/utils/jwt");
+    const app = require("./src/app");
+    const devtools = require("./src/services/devtools.service");
+    const server = await new Promise((resolve) => { const s = http.createServer(app).listen(0, () => resolve(s)); });
+    const base = `http://127.0.0.1:${server.address().port}/api/v1`;
+    const mkAdmin = async (name, role) => {
+      const [id] = await db("admins").insert({ name, email: `${name}@override.test`, password_hash: await bcrypt.hash("a-long-password-1", 4), role });
+      return { id, token: signToken({ id, type: "admin" }) };
+    };
+    const superA = await mkAdmin("Override Super", "super_admin");
+    const opsA = await mkAdmin("Override Ops", "ops");
+    const supA = await mkAdmin("Override Support", "support");
+    const call = async (who, method, p, body) => {
+      const r = await fetch(base + p, { method, headers: { Authorization: `Bearer ${who.token}`, ...(body ? { "Content-Type": "application/json" } : {}) }, body: body ? JSON.stringify(body) : undefined });
+      const text = await r.text();
+      let json = null; try { json = JSON.parse(text); } catch { /* none */ }
+      return { status: r.status, body: json, text };
+    };
+    const otherRiders = await db("riders").select("id", "status");
+    try {
+      await db("riders").update({ status: "inactive" });
+      const [riderId] = await db("riders").insert({ name: "Override Rider", phone: "8500000074", status: "active", last_known_lat: 22.5810, last_known_lng: 88.4610, wallet_balance: 0 });
+      const place = async (phone) => {
+        const [custId] = await db("users").insert({ name: "Override Customer", phone, wallet_balance: 0 });
+        const r = fakeRes();
+        await orderController.placeOrder(fakeReq({ items: [{ item_id: fishCurryId, quantity: 1 }], delivery_lat: 22.5805, delivery_lng: 88.4605, delivery_address: "Override St", payment_method: "cod" }, {}, { id: custId, type: "customer" }), r);
+        return r.body.order.id;
+      };
+      const get = (id) => db("orders").where({ id }).first();
+      const path = (id) => `/admin/orders/${id}/mark-delivered`;
+      const reason = "Customer could not show the delivery code in the web app";
+
+      // --- roles + validation
+      const oA = await place("8000074001");
+      await devtools.advanceOrder(oA, { to: "on_the_way" });
+      const a0 = await get(oA);
+      const total = Number(a0.grand_total);
+      check("setup: on the way, COD, a rider is assigned", a0.status === "on_the_way" && a0.payment_method === "cod" && a0.rider_id && a0.delivered_at === null && a0.payment_status !== "paid");
+      check("support -> 403 forbidden_role", (await call(supA, "POST", path(oA), { reason, cod_amount_collected: total })).body.code === "forbidden_role");
+      check("no reason / too short / too long -> 400 reason_required", (await call(opsA, "POST", path(oA), { cod_amount_collected: total })).body.code === "reason_required" && (await call(opsA, "POST", path(oA), { reason: "no", cod_amount_collected: total })).status === 400 && (await call(opsA, "POST", path(oA), { reason: "x".repeat(301), cod_amount_collected: total })).status === 400 && (await call(opsA, "POST", path(oA), { reason: "      ", cod_amount_collected: total })).status === 400);
+      check("COD without the amount -> 400, a wrong amount -> 400 (same messages as the rider endpoint)", (await call(opsA, "POST", path(oA), { reason })).body.error === "cod_amount_collected is required to mark a COD order delivered" && /does not match order total/.test((await call(opsA, "POST", path(oA), { reason, cod_amount_collected: total + 1 })).body.error));
+      check("unknown order -> 404", (await call(opsA, "POST", path(999999), { reason, cod_amount_collected: 1 })).status === 404);
+      const aStill = await get(oA);
+      check("every refusal changed nothing", aStill.status === "on_the_way" && aStill.delivered_at === null && aStill.delivered_override_at === null);
+
+      // --- the rider's own endpoint still checks the OTP (shared helper didn't loosen it)
+      const wrongOtp = fakeRes();
+      await orderController.markDelivered(fakeReq({ delivery_otp: "000000x", cod_amount_collected: total }, { id: String(oA) }, { id: a0.rider_id, type: "rider" }), wrongOtp);
+      check("rider markDelivered with a wrong code is still refused (400) and changes nothing", wrongOtp.statusCode === 400 && (await get(oA)).status === "on_the_way");
+
+      // --- success: COD, from on_the_way, by ops, no OTP
+      const riderBefore = Number((await db("riders").where({ id: a0.rider_id }).first()).wallet_balance);
+      const ok = await call(opsA, "POST", path(oA), { reason, cod_amount_collected: total });
+      const a1 = await get(oA);
+      const ledger = await db("wallet_ledger").where({ owner_type: "rider", owner_id: a0.rider_id, related_order_id: oA, reason: "cod_collected" });
+      const riderAfter = Number((await db("riders").where({ id: a0.rider_id }).first()).wallet_balance);
+      check("ops marks it delivered without the code -> 200", ok.status === 200 && ok.body.message === "Marked delivered" && ok.body.order.status === "delivered" && ok.body.order.delivery_otp === undefined);
+      check("same side effects as the rider path: delivered_at set, payment paid, rider COD debit = grand_total, wallet moved, payout frozen", a1.status === "delivered" && a1.delivered_at !== null && a1.payment_status === "paid" && ledger.length === 1 && Number(ledger[0].amount) === total && ledger[0].entry_type === "debit" && Math.abs(riderBefore - riderAfter - total) < 0.01 && a1.rider_payout !== null && Number(a1.rider_payout) > 0);
+      check("audit stored on the order: admin id, reason, time", a1.delivered_override_by_admin_id === opsA.id && a1.delivered_override_reason === reason && a1.delivered_override_at !== null);
+      check("response carries delivered_override { by_admin_id, by_admin_name, reason, at }", ok.body.delivered_override.by_admin_id === opsA.id && ok.body.delivered_override.by_admin_name === "Override Ops" && ok.body.delivered_override.reason === reason && typeof ok.body.delivered_override.at === "string");
+      const detail = await call(supA, "GET", `/admin/orders/${oA}`);
+      check("GET /admin/orders/:id returns delivered_override (name, reason, at) to every role; no delivery_otp", detail.status === 200 && detail.body.delivered_override.by_admin_name === "Override Ops" && detail.body.delivered_override.reason === reason && detail.body.order.delivery_otp === undefined && detail.body.order.delivered_override_reason === reason);
+      const again = await call(superA, "POST", path(oA), { reason, cod_amount_collected: total });
+      check("a second call -> 409 and no second ledger row", again.status === 409 && (await db("wallet_ledger").where({ related_order_id: oA, reason: "cod_collected" })).length === 1);
+
+      // --- a normally delivered order has no override
+      const oN = await place("8000074002");
+      await devtools.advanceOrder(oN, { to: "delivered" });
+      const normal = await call(supA, "GET", `/admin/orders/${oN}`);
+      check("a normally delivered order: delivered_override is null", normal.body.order.status === "delivered" && normal.body.delivered_override === null);
+
+      // --- status guards
+      const oP = await place("8000074003");
+      check("a placed order -> 409", (await call(opsA, "POST", path(oP), { reason, cod_amount_collected: 1 })).status === 409);
+      await devtools.advanceOrder(oP, { to: "accepted" });
+      check("an accepted order (not picked up yet) -> 409", (await call(opsA, "POST", path(oP), { reason, cod_amount_collected: 1 })).status === 409);
+      await devtools.advanceOrder(oP, { to: "picked_up" });
+      await db("orders").where({ id: oP }).update({ rider_id: null });
+      const noRider = await call(opsA, "POST", path(oP), { reason, cod_amount_collected: Number((await get(oP)).grand_total) });
+      check("picked up but no rider assigned -> 409", noRider.status === 409 && (await get(oP)).status === "picked_up");
+      await db("orders").where({ id: oP }).update({ rider_id: a0.rider_id });
+
+      // --- from picked_up, online (already paid) order: amount ignored, no cash ledger, super_admin allowed
+      await db("orders").where({ id: oP }).update({ payment_method: "online", payment_status: "paid" });
+      const online = await call(superA, "POST", path(oP), { reason: "Rider could not reach the customer for the code" });
+      const p1 = await get(oP);
+      check("picked_up + online order: delivered by super_admin, no cod amount needed, no cash debit, payout frozen", online.status === 200 && p1.status === "delivered" && p1.payment_status === "paid" && p1.delivered_override_by_admin_id === superA.id && (await db("wallet_ledger").where({ related_order_id: oP, reason: "cod_collected" })).length === 0 && p1.rider_payout !== null);
+    } finally {
+      for (const r of otherRiders) await db("riders").where({ id: r.id }).update({ status: r.status });
       await new Promise((resolve) => server.close(resolve));
     }
   }

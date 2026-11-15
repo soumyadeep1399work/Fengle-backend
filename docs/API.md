@@ -270,9 +270,10 @@ All list endpoints accept `?page=&limit=` (default limit 50, max 200) and return
 | Method | Path | Notes |
 |---|---|---|
 | GET | `/admin/orders?status=&q=&restaurant_id=&rider_id=&from=&to=&payment_method=` | `q` matches the order id (numeric) or a customer phone substring. `from`/`to` are ISO dates on `created_at`. Rows: `customer_id/name/phone`, `restaurant_id/name`, `rider_id/name`, `category_names` (array), `item_count`. |
-| GET | `/admin/orders/:id` | `{ order, customer: {id,name,phone,email,status}, restaurant: {id,name,phone,address,status}\|null, rider: {id,name,phone,status}\|null, items, wallet_ledger }` — siblings of `order`, not nested inside it. `items` = order_items rows + `name`/`category_name`. No `accepted_at`/`on_the_way_at` (known gap — only `picked_up_at`/`delivered_at`/`cancelled_at` exist). |
+| GET | `/admin/orders/:id` | `{ order, customer: {id,name,phone,email,status}, restaurant: {id,name,phone,address,status}\|null, rider: {id,name,phone,status}\|null, items, wallet_ledger, delivered_override: { by_admin_id, by_admin_name, reason, at }\|null }` — siblings of `order`, not nested inside it (`delivered_override` is set only when an admin used mark-delivered). `items` = order_items rows + `name`/`category_name`. No `accepted_at`/`on_the_way_at` (known gap — only `picked_up_at`/`delivered_at`/`cancelled_at` exist). |
 | POST | `/admin/orders/:id/cancel` | body `{ reason? }`. Works at any pre-delivered/cancelled status, bypassing the customer's own 60s buffer rule. Sets `cancel_reason`, `cancelled_by: "admin"`; refunds to wallet if paid. 409 if already delivered/cancelled. |
 | POST | `/admin/orders/:id/reassign-rider` | body `{ rider_id }`. Only while `accepted`\|`picked_up`\|`on_the_way`; new rider must be `active`. |
+| POST | `/admin/orders/:id/mark-delivered` | **"Mark delivered (OTP issue)" override** (super_admin + ops; support 403 `forbidden_role`). Body `{ reason (required, 5-300 chars), cod_amount_collected }`. Only from `picked_up`\|`on_the_way` with a rider assigned (409 otherwise, also 409 if already delivered). COD: `cod_amount_collected` required and must equal `grand_total` (same 400 messages as the rider endpoint); online orders ignore it. Skips the delivery-code check and runs the SAME transaction as the rider's `POST /orders/:id/delivered` (shared `completeDelivery`: `delivered_at`, `payment_status` paid for COD, rider `cod_collected` ledger debit, frozen `rider_payout`, then the delivered push + waiting-order dispatch). Audit: `orders.delivered_override_by_admin_id` / `delivered_override_reason` / `delivered_override_at`. Response `{ message, order, delivered_override }`. Never hand-edit order status in the DB. |
 
 ### Riders
 
@@ -338,6 +339,7 @@ A role that isn't allowed gets **403** `{ error: "Your role doesn't allow this a
 | `GET /admin/customers/export.csv`, anything under `/admin/admins` | yes | no | no |
 | `POST /admin/orders/:id/cancel` | yes | yes | yes |
 | `POST /admin/orders/:id/reassign-rider` | yes | yes | no |
+| `POST /admin/orders/:id/mark-delivered` | yes | yes | no |
 | Restaurants: onboard, `PATCH`, add/remove category, `POST …/verification` | yes | yes | no |
 | Riders: `PATCH` status, `POST …/verification` | yes | yes | no |
 | Catalog: `PATCH /admin/categories/:id`, `…/merge`, admin `POST /categories`, `POST`/`PATCH /items`, `POST /uploads/image` | yes | yes | no |

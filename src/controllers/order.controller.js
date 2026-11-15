@@ -841,22 +841,37 @@ async function markDelivered(req, res) {
     return res.status(400).json({ error: "Incorrect delivery code. Please confirm the code with the customer before marking this delivered." });
   }
 
-  if (order.payment_method === "cod") {
-    if (cod_amount_collected == null) {
-      return res.status(400).json({ error: "cod_amount_collected is required to mark a COD order delivered" });
-    }
-    if (Number(cod_amount_collected) !== Number(order.grand_total)) {
-      return res.status(400).json({
-        error: `Collected amount (₹${cod_amount_collected}) does not match order total (₹${order.grand_total}). Please verify with the customer before confirming.`,
-      });
-    }
-  }
+  const codError = codAmountError(order, cod_amount_collected);
+  if (codError) return res.status(400).json({ error: codError });
 
+  await completeDelivery(order, { cod_amount_collected });
+  res.json({ message: "Marked delivered" });
+}
+
+/** For a COD order the collected amount is required and must equal the total; null when fine (online orders ignore it). */
+function codAmountError(order, cod_amount_collected) {
+  if (order.payment_method !== "cod") return null;
+  if (cod_amount_collected == null) return "cod_amount_collected is required to mark a COD order delivered";
+  if (Number(cod_amount_collected) !== Number(order.grand_total)) {
+    return `Collected amount (₹${cod_amount_collected}) does not match order total (₹${order.grand_total}). Please verify with the customer before confirming.`;
+  }
+  return null;
+}
+
+/**
+ * The ONE place an order becomes delivered: status, delivered_at, COD paid + the rider's COD ledger debit, the frozen rider payout, then
+ * the delivered push and the waiting-order dispatch. The rider's OTP-checked markDelivered and the admin "mark delivered (OTP issue)"
+ * override both call it, so they cannot drift. Callers validate first (status, rider, OTP, codAmountError). `override` (admin only) stamps
+ * who did it and why on the order in the SAME transaction.
+ */
+async function completeDelivery(order, { cod_amount_collected, override = null } = {}) {
+  const now = new Date();
   await db.transaction(async (trx) => {
-    await trx("orders").where({ id }).update({
+    await trx("orders").where({ id: order.id }).update({
       status: "delivered",
-      delivered_at: new Date(),
+      delivered_at: now,
       payment_status: order.payment_method === "cod" ? "paid" : order.payment_status,
+      ...(override ? { delivered_override_by_admin_id: override.adminId, delivered_override_reason: override.reason, delivered_override_at: now } : {}),
     });
 
     if (order.payment_method === "cod") {
@@ -867,9 +882,8 @@ async function markDelivered(req, res) {
     await riderPay.recordPayoutOnDelivery(trx, order);
   });
 
-  notifyLater(() => orderPush.orderDelivered(id));
+  notifyLater(() => orderPush.orderDelivered(order.id));
   notifyLater(() => riderDispatch.assignWaitingOrdersSafe()); // this rider is free again: hand them the longest-waiting pickup
-  res.json({ message: "Marked delivered" });
 }
 
 // ---------------------------------------------------------------------------
@@ -1278,6 +1292,8 @@ module.exports = {
   markPickedUp,
   markOnTheWay,
   markDelivered,
+  completeDelivery,
+  codAmountError,
   getOrder,
   getOrderStatus,
   getOrderRider,
