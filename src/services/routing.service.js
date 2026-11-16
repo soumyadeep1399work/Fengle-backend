@@ -57,7 +57,7 @@ async function findCandidates({ items, customerLat, customerLng, includeClosed =
     const stockRows = await db("restaurant_items")
       .where({ restaurant_id: restaurant.id })
       .whereIn("item_id", itemIds)
-      .andWhere({ is_available: true })
+      .andWhere({ is_available: true, is_listed: true }) // in stock only if the admin listed it for this kitchen AND the kitchen has it switched on
       .select("item_id");
 
     const availableItemIds = new Set(stockRows.map((r) => r.item_id));

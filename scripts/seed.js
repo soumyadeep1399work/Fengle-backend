@@ -185,7 +185,7 @@ async function main() {
       // Stock every item in the category; never reset a toggle that already exists.
       for (const itemId of itemIdsByCategory[catName]) {
         const stock = await db("restaurant_items").where({ restaurant_id: restaurantId, item_id: itemId }).first();
-        if (!stock) await db("restaurant_items").insert({ restaurant_id: restaurantId, item_id: itemId, is_available: true });
+        if (!stock) await db("restaurant_items").insert({ restaurant_id: restaurantId, item_id: itemId, is_available: true, is_listed: true });
       }
     }
     if (r.cats.length === 2) clubPairs.add(r.cats.slice().sort().join("  <->  "));

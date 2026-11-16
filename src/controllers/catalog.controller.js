@@ -66,6 +66,7 @@ async function getCategoryItemsWithAvailability(lat, lng, categoryId, now = new 
   const rows = await db("items")
     .join("restaurant_items", "items.id", "restaurant_items.item_id")
     .whereIn("restaurant_items.restaurant_id", [...byId.keys()])
+    .andWhere("restaurant_items.is_listed", true) // a dish the admin has not listed for a kitchen does not exist for it
     .andWhere("items.category_id", categoryId)
     .andWhere("items.is_active", true)
     .select([...ITEM_COLUMNS, "restaurant_items.restaurant_id as kitchen_id", "restaurant_items.is_available as kitchen_item_on"]);
@@ -199,6 +200,7 @@ async function getCategoryIdsWithStock(lat, lng) {
     })
     .whereIn("rc.restaurant_id", inRangeRestaurantIds)
     .andWhere("ri.is_available", true)
+    .andWhere("ri.is_listed", true)
     .andWhere("i.is_active", true)
     .distinct("rc.category_id");
   return new Set(rows.map((r) => r.category_id));
@@ -354,6 +356,7 @@ async function searchItems(req, res) {
     .join("restaurant_items", "items.id", "restaurant_items.item_id")
     .whereIn("restaurant_items.restaurant_id", inRangeRestaurantIds)
     .andWhere("restaurant_items.is_available", true)
+    .andWhere("restaurant_items.is_listed", true)
     .andWhere("items.is_active", true)
     .andWhere((qb) => qb.where("items.name", "like", `%${q}%`).orWhere("items.description", "like", `%${q}%`));
 
@@ -386,6 +389,7 @@ async function getPopularItems(req, res) {
     .join("restaurant_items", "items.id", "restaurant_items.item_id")
     .whereIn("restaurant_items.restaurant_id", inRangeRestaurantIds)
     .andWhere("restaurant_items.is_available", true)
+    .andWhere("restaurant_items.is_listed", true)
     .andWhere("items.is_active", true)
     .groupBy(...ITEM_COLUMNS)
     .orderBy("items.id")
@@ -428,6 +432,7 @@ async function getDeals(req, res) {
     .join("restaurant_items", "items.id", "restaurant_items.item_id")
     .whereIn("restaurant_items.restaurant_id", inRangeRestaurantIds)
     .andWhere("restaurant_items.is_available", true)
+    .andWhere("restaurant_items.is_listed", true)
     .andWhere("items.is_active", true)
     .whereNotNull("items.offer_price")
     .groupBy(...ITEM_COLUMNS)
@@ -642,6 +647,12 @@ async function updateItem(req, res) {
   }
 
   await db("items").where({ id }).update({ ...fields, updated_at: db.fn.now() });
+  if (type === "admin" && item.awaiting_price && fields.awaiting_price === false && item.created_by_restaurant_id) {
+    // The admin priced a dish a kitchen created: it is listed for that kitchen from now on (an existing on/off choice is kept; a new row starts switched off).
+    const own = await db("restaurant_items").where({ restaurant_id: item.created_by_restaurant_id, item_id: id }).first("id");
+    if (own) await db("restaurant_items").where({ id: own.id }).update({ is_listed: true });
+    else await db("restaurant_items").insert({ restaurant_id: item.created_by_restaurant_id, item_id: id, is_listed: true, is_available: false });
+  }
   const updatedRow = await db("items").where({ id }).first();
   res.json({ item: presentItemFor(type, updatedRow), ...(type === "admin" && vendorCostWarning(updatedRow) ? { warning: vendorCostWarning(updatedRow) } : {}) });
 }
@@ -711,7 +722,7 @@ async function createItem(req, res) {
 
   // A restaurant creating an item implicitly has it in stock at their own kitchen.
   if (type === "restaurant") {
-    await db("restaurant_items").insert({ restaurant_id: actorId, item_id: id, is_available: true });
+    await db("restaurant_items").insert({ restaurant_id: actorId, item_id: id, is_available: true, is_listed: false }); // listed automatically when an admin sets its price
   }
 
   const createdRow = await db("items").where({ id }).first();
@@ -731,12 +742,12 @@ async function setItemAvailability(req, res) {
     return res.status(403).json({ error: "Not authorized to update this restaurant's stock" });
   }
 
+  // Two-layer menu: a kitchen switches only the dishes an admin has LISTED for it. An unlisted dish does not exist for the kitchen.
   const existing = await db("restaurant_items").where({ restaurant_id: restaurantId, item_id: itemId }).first();
-  if (existing) {
-    await db("restaurant_items").where({ id: existing.id }).update({ is_available: Boolean(is_available) });
-  } else {
-    await db("restaurant_items").insert({ restaurant_id: restaurantId, item_id: itemId, is_available: Boolean(is_available) });
+  if (!existing || !existing.is_listed) {
+    return res.status(400).json({ error: "This dish is not on your menu. Ask Fengle to list it for you.", code: "item_not_listed" });
   }
+  await db("restaurant_items").where({ id: existing.id }).update({ is_available: Boolean(is_available) });
 
   res.json({ message: "Availability updated" });
 }

@@ -1,5 +1,5 @@
 const db = require("../config/db");
-const { menuOffCounts } = require("./adminKitchenMenu.controller");
+const { menuCounts } = require("./adminKitchenMenu.controller");
 const { normalizeCategoryName, findSimilar, validateCategoryName } = require("../utils/categoryName");
 const categoryService = require("../services/category.service");
 const { paginationParams } = require("../utils/pagination");
@@ -85,12 +85,12 @@ async function listRestaurants(req, res) {
   const orderCountRows = ids.length ? await db("orders").whereIn("restaurant_id", ids).select("restaurant_id").count({ n: "*" }).groupBy("restaurant_id") : [];
   const orderCountById = Object.fromEntries(orderCountRows.map((r) => [r.restaurant_id, Number(r.n)]));
   const docSummaries = await partnerDocuments.summariesFor("restaurant", ids);
-  const menuOff = await menuOffCounts(ids); // dishes switched off per kitchen
+  const menuStats = await menuCounts(ids); // listed dishes and how many of them the kitchen has switched off
 
   res.json({
     restaurants: restaurants.map((r) => ({
       ...presentHours(r), hasAgreementSelfie: !!r.hasAgreementSelfie, has_bank_account: !!r.has_bank_account, order_count: orderCountById[r.id] || 0, documents: docSummaries.get(Number(r.id)),
-      menu_off_count: menuOff.get(Number(r.id)) || 0,
+      menu_listed_count: (menuStats.get(Number(r.id)) || { listed: 0 }).listed, menu_off_count: (menuStats.get(Number(r.id)) || { off: 0 }).off,
     })),
     page, limit, total: Number(total),
   });
@@ -402,6 +402,8 @@ async function getMyMenu(req, res) {
     .where("restaurant_categories.restaurant_id", req.auth.id)
     // Live dishes, plus this kitchen's own dishes still waiting for an admin to set the price.
     .andWhere((qb) => qb.where("items.is_active", true).orWhere((q) => q.where("items.awaiting_price", true).andWhere("items.created_by_restaurant_id", req.auth.id)))
+    // Two-layer menu: only the dishes an admin LISTED for this kitchen (plus its own dishes still awaiting a price, so it can see what it created).
+    .andWhere((qb) => qb.where("restaurant_items.is_listed", true).orWhere((q) => q.where("items.awaiting_price", true).andWhere("items.created_by_restaurant_id", req.auth.id)))
     .orderBy([{ column: "categories.name" }, { column: "items.id" }])
     .select(
       "items.id", "items.name", "items.description", "items.price", "items.image_url", "items.is_veg",

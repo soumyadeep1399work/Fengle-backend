@@ -62,11 +62,11 @@ async function main() {
 
   // Stock: Restaurant A has Fish Curry + Rasgulla. Restaurant B has all three (Bengali + South Indian).
   await db("restaurant_items").insert([
-    { restaurant_id: restA, item_id: fishCurryId, is_available: true },
-    { restaurant_id: restA, item_id: rasgullaId, is_available: true },
-    { restaurant_id: restB, item_id: fishCurryId, is_available: true },
-    { restaurant_id: restB, item_id: rasgullaId, is_available: true },
-    { restaurant_id: restB, item_id: dosaId, is_available: true },
+    { restaurant_id: restA, item_id: fishCurryId, is_listed: true, is_available: true },
+    { restaurant_id: restA, item_id: rasgullaId, is_listed: true, is_available: true },
+    { restaurant_id: restB, item_id: fishCurryId, is_listed: true, is_available: true },
+    { restaurant_id: restB, item_id: rasgullaId, is_listed: true, is_available: true },
+    { restaurant_id: restB, item_id: dosaId, is_listed: true, is_available: true },
   ]);
 
   const [customerId] = await db("users").insert({ name: "Test Customer", phone: "8000000001", wallet_balance: 0 });
@@ -194,7 +194,7 @@ async function main() {
 
   console.log("\n--- Test 6: Minimum order value enforced ---");
   const [cheapItemId] = await db("items").insert({ category_id: bengaliCatId, name: "Small Sweet", price: 20, created_by_type: "admin" });
-  await db("restaurant_items").insert({ restaurant_id: restA, item_id: cheapItemId, is_available: true });
+  await db("restaurant_items").insert({ restaurant_id: restA, item_id: cheapItemId, is_listed: true, is_available: true });
   let smallOrderRes = fakeRes();
   await orderController.placeOrder(
     fakeReq(
@@ -396,7 +396,7 @@ async function main() {
   const byId = Object.fromEntries(menuRes.body.items.map((i) => [i.id, i]));
   check("menu lists an item that was switched OFF (so it can be switched back on)", byId[rasgullaId] && byId[rasgullaId].is_available === false);
   check("menu lists an in-stock item as available", byId[fishCurryId] && byId[fishCurryId].is_available === true);
-  check("item with no restaurant_items row shows as unavailable (matches routing)", byId[noRowItemId] && byId[noRowItemId].is_available === false);
+  check("a dish the admin has not listed for the kitchen (no restaurant_items row) is NOT on its menu (two-layer menu)", byId[noRowItemId] === undefined);
   check("menu excludes categories the restaurant isn't approved for (South Indian)", byId[dosaId] === undefined);
   check("menu items carry category_name and a numeric price", byId[fishCurryId].category_name === "Bengali" && byId[fishCurryId].price === 250);
 
@@ -642,7 +642,7 @@ async function main() {
   check("without lat/lng every active category is returned (unchanged behaviour), empty ones included", allCats.some((c) => c.name === "Biriyani") && allCats.some((c) => c.name === "Momos"));
   const momosItem = await createItem({ category_id: momos.body.category.id, name: "Steamed Momo", price: 90, image_url: "http://192.168.1.16:4000/uploads/momo.jpg" });
   check("a priced dish is added to the kitchen's new category", momosItem.statusCode === 201);
-  await db("restaurant_items").insert({ restaurant_id: restA, item_id: momosItem.body.item.id, is_available: true }); // the kitchen stocks it
+  await db("restaurant_items").insert({ restaurant_id: restA, item_id: momosItem.body.item.id, is_listed: true, is_available: true }); // the kitchen stocks it
   check("category with no photo borrows the first dish photo", (await listCats({})).body.categories.find((c) => c.name === "Momos").image_url === "http://192.168.1.16:4000/uploads/momo.jpg");
   const detailMomos = fakeRes();
   await catalogCtl.getCategoryDetail({ params: { id: momos.body.category.id }, query: { lat: "22.5805", lng: "88.4605" }, body: {} }, detailMomos);
@@ -1863,7 +1863,7 @@ async function main() {
     await patch({ quantity_value: 500, quantity_unit: "gm" });
 
     // ---- every read endpoint carries it
-    await db("restaurant_items").insert({ restaurant_id: restA, item_id: itemId, is_available: true });
+    await db("restaurant_items").insert({ restaurant_id: restA, item_id: itemId, is_listed: true, is_available: true });
     const near = { lat: "22.5805", lng: "88.4605" };
     const findIn = (list) => (list || []).find((i) => i.id === itemId);
     const listRes = fakeRes();
@@ -2004,7 +2004,7 @@ async function main() {
 
     // ---- the offer drives the quote, the order, GST and commission
     const [offerCustomerId] = await db("users").insert({ name: "Offer Customer", phone: "8000000037", wallet_balance: 0 });
-    await db("restaurant_items").insert({ restaurant_id: restA, item_id: pid, is_available: true }).onConflict(["restaurant_id", "item_id"]).ignore(); // already stocked when the kitchen created it
+    await db("restaurant_items").insert({ restaurant_id: restA, item_id: pid, is_listed: true, is_available: true }).onConflict(["restaurant_id", "item_id"]).ignore(); // already stocked when the kitchen created it
     const quote = fakeRes();
     await cartController.quoteCart(fakeReq({ items: [{ item_id: pid, quantity: 2 }], delivery_lat: 22.5805, delivery_lng: 88.4605 }, {}, { id: offerCustomerId, type: "customer" }), quote);
     check("POST /cart/quote charges the offer price (2 x 150 = 300, not 400)", quote.body.itemTotal === 300);
@@ -2569,7 +2569,7 @@ async function main() {
       const kitchen = { id: K, type: "restaurant" };
       const create = async (body, auth = adminAuth) => { const r = fakeRes(); await catalogCtl42.createItem(fakeReq({ category_id: catK, ...body }, {}, auth), r); return r; };
       const patch = async (id, body, auth = adminAuth) => { const r = fakeRes(); await catalogCtl42.updateItem(fakeReq(body, { id }, auth), r); return r; };
-      const stock = (itemId) => db("restaurant_items").insert({ restaurant_id: K, item_id: itemId, is_available: true }).onConflict(["restaurant_id", "item_id"]).ignore();
+      const stock = (itemId) => db("restaurant_items").insert({ restaurant_id: K, item_id: itemId, is_listed: true, is_available: true }).onConflict(["restaurant_id", "item_id"]).ignore();
 
       // ---- vendor cost on dishes: admin-only, validated, margin, loss-leader warning
       const X = await create({ name: "Vendor X", price: 200, vendor_cost: "120" });
@@ -3428,7 +3428,7 @@ async function main() {
       const [dish] = await db("items").insert({ category_id: cat, name: "Gate Dish", price: 200, created_by_type: "admin" });
       const [kit] = await db("restaurants").insert({ name: "Gate Kitchen", phone: "8600005001", address: "Newtown", lat: LAT, lng: LNG, radius_km: 5, status: "active" });
       await db("restaurant_categories").insert({ restaurant_id: kit, category_id: cat });
-      await db("restaurant_items").insert({ restaurant_id: kit, item_id: dish, is_available: true });
+      await db("restaurant_items").insert({ restaurant_id: kit, item_id: dish, is_listed: true, is_available: true });
       const [cust] = await db("users").insert({ name: "Gate Customer", phone: "8000005001", wallet_balance: 500 });
       const mkRider = async (name, phone, extra = {}) => (await db("riders").insert({ name, phone, status: "active", wallet_balance: 0, last_known_lat: LAT + 0.01, last_known_lng: LNG, ...extra }))[0];
       const custTok = signToken({ id: cust, type: "customer" });
@@ -3586,7 +3586,7 @@ async function main() {
       const mkKitchen = async (name, phone, dLat, extra = {}) => {
         const [id] = await db("restaurants").insert({ name, phone, address: "Newtown", lat: LAT + dLat, lng: LNG, radius_km: 5, status: "active", ...extra });
         await db("restaurant_categories").insert({ restaurant_id: id, category_id: cat });
-        await db("restaurant_items").insert({ restaurant_id: id, item_id: dish, is_available: true });
+        await db("restaurant_items").insert({ restaurant_id: id, item_id: dish, is_listed: true, is_available: true });
         return id;
       };
       const kNear = await mkKitchen("Hours Near", "8600005101", 0.005); // nearest
@@ -4333,8 +4333,8 @@ async function main() {
       const kit = await mkKitchen("Deals Kitchen", "8600005901", LAT + 0.005, LNG);
       const kitFar = await mkKitchen("Deals Far Kitchen", "8600005902", LAT + 0.5, LNG); // ~55 km away
       await db("restaurant_items").insert([
-        { restaurant_id: kit, item_id: iBig, is_available: true }, { restaurant_id: kit, item_id: iSmall, is_available: true }, { restaurant_id: kit, item_id: iExpired, is_available: true },
-        { restaurant_id: kit, item_id: iPlain, is_available: true }, { restaurant_id: kit, item_id: iGone, is_available: false }, { restaurant_id: kitFar, item_id: iFar, is_available: true },
+        { restaurant_id: kit, item_id: iBig, is_listed: true, is_available: true }, { restaurant_id: kit, item_id: iSmall, is_listed: true, is_available: true }, { restaurant_id: kit, item_id: iExpired, is_listed: true, is_available: true },
+        { restaurant_id: kit, item_id: iPlain, is_listed: true, is_available: true }, { restaurant_id: kit, item_id: iGone, is_listed: true, is_available: false }, { restaurant_id: kitFar, item_id: iFar, is_listed: true, is_available: true },
       ]);
 
       const deals = await call(null, "GET", `/items/deals?lat=${LAT}&lng=${LNG}`);
@@ -4410,7 +4410,7 @@ async function main() {
       const mkKitchen = async (name, phone, dLat, extra = {}) => {
         const [id] = await db("restaurants").insert({ name, phone, address: "Newtown", lat: LAT + dLat, lng: LNG, radius_km: 5, status: "active", ...extra });
         await db("restaurant_categories").insert({ restaurant_id: id, category_id: cat });
-        await db("restaurant_items").insert({ restaurant_id: id, item_id: dish, is_available: true });
+        await db("restaurant_items").insert({ restaurant_id: id, item_id: dish, is_listed: true, is_available: true });
         return id;
       };
       const kNear = await mkKitchen("Switch Near", "8600006001", 0.005);
@@ -4554,7 +4554,7 @@ async function main() {
       const mkKitchen = async (name, phone, dLat) => {
         const [id] = await db("restaurants").insert({ name, phone, address: "Newtown", lat: LAT + dLat, lng: LNG, radius_km: 5, status: "active" });
         await db("restaurant_categories").insert({ restaurant_id: id, category_id: cat });
-        await db("restaurant_items").insert({ restaurant_id: id, item_id: dish, is_available: true });
+        await db("restaurant_items").insert({ restaurant_id: id, item_id: dish, is_listed: true, is_available: true });
         return id;
       };
       const k1 = await mkKitchen("Alarm One", "8600006101", 0.005);
@@ -5131,7 +5131,7 @@ async function main() {
       const [dish] = await db("items").insert({ category_id: cat, name: "Rider Alarm Dish", price: 200, created_by_type: "admin" });
       const [kit] = await db("restaurants").insert({ name: "Rider Alert Kitchen", phone: "8600006501", address: "Plot 9, Sector 5, Salt Lake Electronics Complex, Kolkata 700091", lat: LAT + 0.005, lng: LNG, radius_km: 5, status: "active" });
       await db("restaurant_categories").insert({ restaurant_id: kit, category_id: cat });
-      await db("restaurant_items").insert({ restaurant_id: kit, item_id: dish, is_available: true });
+      await db("restaurant_items").insert({ restaurant_id: kit, item_id: dish, is_listed: true, is_available: true });
       const mkRider = async (name, phone, dLat) => (await db("riders").insert({ name, phone, status: "active", wallet_balance: 0, last_known_lat: LAT + dLat, last_known_lng: LNG }))[0];
       const r1 = await mkRider("Alarm Rider One", "8500006501", 0.006), r2 = await mkRider("Alarm Rider Two", "8500006502", 0.02);
       const [cust] = await db("users").insert({ name: "Rider Alarm Customer", phone: "8000006501", wallet_balance: 0 });
@@ -5423,7 +5423,7 @@ async function main() {
       const [dish] = await db("items").insert({ category_id: cat, name: "Arrival Dish", price: 200, created_by_type: "admin" });
       const [kit] = await db("restaurants").insert({ name: "Arrival Kitchen", phone: "8600006801", address: "Newtown", lat: LAT + 0.005, lng: LNG, radius_km: 5, status: "active" });
       await db("restaurant_categories").insert({ restaurant_id: kit, category_id: cat });
-      await db("restaurant_items").insert({ restaurant_id: kit, item_id: dish, is_available: true });
+      await db("restaurant_items").insert({ restaurant_id: kit, item_id: dish, is_listed: true, is_available: true });
       const mkRider = async (name, phone, dLat) => (await db("riders").insert({ name, phone, status: "active", wallet_balance: 0, last_known_lat: LAT + dLat, last_known_lng: LNG }))[0];
       const r1 = await mkRider("Arrival Rider One", "8500006801", 0.006), r2 = await mkRider("Arrival Rider Two", "8500006802", 0.02);
       const [cust] = await db("users").insert({ name: "Arrival Customer", phone: "8000006801", wallet_balance: 0 });
@@ -5618,7 +5618,7 @@ async function main() {
       const mkKitchen = async (name, phone, dLat) => { const [id] = await db("restaurants").insert({ name, phone, address: "Newtown", lat: LAT + dLat, lng: LNG, radius_km: 5, status: "active" }); await db("restaurant_categories").insert({ restaurant_id: id, category_id: cat }); return id; };
       const kFar = await mkKitchen("Road Far Kitchen", "8600006901", 0.054);   // ~6 km: inside the 7 km ceiling, beyond the 5 km free radius
       const kNear = await mkKitchen("Road Near Kitchen", "8600006902", 0.036); // ~4 km
-      await db("restaurant_items").insert([{ restaurant_id: kFar, item_id: dish, is_available: true }, { restaurant_id: kFar, item_id: dish2, is_available: true }, { restaurant_id: kNear, item_id: dish2, is_available: true }]);
+      await db("restaurant_items").insert([{ restaurant_id: kFar, item_id: dish, is_listed: true, is_available: true }, { restaurant_id: kFar, item_id: dish2, is_listed: true, is_available: true }, { restaurant_id: kNear, item_id: dish2, is_listed: true, is_available: true }]);
       const [rider] = await db("riders").insert({ name: "Road Rider", phone: "8500006901", status: "active", wallet_balance: 0, last_known_lat: LAT + 0.05, last_known_lng: LNG });
       const [cust] = await db("users").insert({ name: "Road Customer", phone: "8000006901", wallet_balance: 0 });
       const custTok = signToken({ id: cust, type: "customer" }), farTok = signToken({ id: kFar, type: "restaurant" }), nearTok = signToken({ id: kNear, type: "restaurant" }), riderTok = signToken({ id: rider, type: "rider" });
@@ -5717,7 +5717,7 @@ async function main() {
       const [dish] = await db("items").insert({ category_id: cat, name: "Details Dish", price: 200, created_by_type: "admin" });
       const [kit] = await db("restaurants").insert({ name: "Details Kitchen", phone: "8600007001", address: "Newtown", lat: LAT + 0.01, lng: LNG, radius_km: 5, status: "active" });
       await db("restaurant_categories").insert({ restaurant_id: kit, category_id: cat });
-      await db("restaurant_items").insert({ restaurant_id: kit, item_id: dish, is_available: true });
+      await db("restaurant_items").insert({ restaurant_id: kit, item_id: dish, is_listed: true, is_available: true });
       const [rider] = await db("riders").insert({ name: "Details Rider", phone: "8500007001", status: "active", wallet_balance: 0, last_known_lat: LAT + 0.011, last_known_lng: LNG });
       const [cust] = await db("users").insert({ name: NAME, phone: PHONE, wallet_balance: 0 });
       const custTok = signToken({ id: cust, type: "customer" }), kitTok = signToken({ id: kit, type: "restaurant" }), riderTok = signToken({ id: rider, type: "rider" });
@@ -6090,7 +6090,7 @@ async function main() {
         await db("restaurant_categories").insert({ restaurant_id: id, category_id: cat });
         return id;
       };
-      const carry = (kitchen, item, on = true) => db("restaurant_items").insert({ restaurant_id: kitchen, item_id: item, is_available: on });
+      const carry = (kitchen, item, on = true) => db("restaurant_items").insert({ restaurant_id: kitchen, item_id: item, is_listed: true, is_available: on });
       const k1 = await mkKitchen("Flag K1", "8700072001", 0.004);
       const k2 = await mkKitchen("Flag K2 offline", "8700072002", 0.006, { is_online: false });
       const kFar = await mkKitchen("Flag K far", "8700072003", 0.3); // ~33 km: out of range
@@ -6186,7 +6186,7 @@ async function main() {
         await db("restaurant_categories").insert({ restaurant_id: id, category_id: cat });
         return id;
       };
-      const carry = (kitchen, item, on = true) => db("restaurant_items").insert({ restaurant_id: kitchen, item_id: item, is_available: on });
+      const carry = (kitchen, item, on = true) => db("restaurant_items").insert({ restaurant_id: kitchen, item_id: item, is_listed: true, is_available: on });
       const kNear1 = await mkKitchen("Area Near 1", "8700073001", 0.004);
       const kNear2 = await mkKitchen("Area Near 2", "8700073002", 0.008);
       const kFar = await mkKitchen("Area Far", "8700073003", 0.3); // ~33 km
@@ -6405,7 +6405,7 @@ async function main() {
       };
       const kA = await mkKitchen("Menu Kitchen A", "8700075001", 0.003); // nearest
       const kB = await mkKitchen("Menu Kitchen B", "8700075002", 0.006);
-      const carry = (k, item, on = true) => db("restaurant_items").insert({ restaurant_id: k, item_id: item, is_available: on });
+      const carry = (k, item, on = true) => db("restaurant_items").insert({ restaurant_id: k, item_id: item, is_listed: true, is_available: on });
       await carry(kA, dX); await carry(kA, dY, false); await carry(kB, dX); // dNoCost: no row at A (= off)
       await carry(kB, dY);
       const menuOf = async (who, k) => (await call(who, "GET", `/admin/restaurants/${k}/menu`));
@@ -6443,15 +6443,16 @@ async function main() {
       const rowA = await db("restaurant_items").where({ restaurant_id: kA, item_id: dX }).first();
       check("audit: updated_by_admin_id is the admin who did it", rowA.updated_by_admin_id === opsA.id && Number(rowA.vendor_cost) === 70);
       const noRow = await p(superA, kA, dNoCost, { vendor_cost: 45 });
-      check("a price on a dish the kitchen has no row for creates the row but keeps it OFF; its cost is the kitchen's 45 though the dish default is null", noRow.status === 200 && noRow.body.item.is_available === false && noRow.body.item.vendor_cost === 45 && noRow.body.item.default_vendor_cost === null);
-      const both = await p(superA, kA, dNoCost, { is_available: true, vendor_cost: null });
-      check("both at once; null clears the override back to the default (here none)", both.body.item.is_available === true && both.body.item.vendor_cost_override === null && both.body.item.vendor_cost === null);
+      check("a price on a dish the kitchen has no row for creates the row but keeps it unlisted and OFF; its cost is the kitchen's 45 though the dish default is null", noRow.status === 200 && noRow.body.item.is_listed === false && noRow.body.item.is_available === false && noRow.body.item.vendor_cost === 45 && noRow.body.item.default_vendor_cost === null);
+      check("the admin's on/off only works on a LISTED dish: is_available on an unlisted one -> 400 item_not_listed", (await p(superA, kA, dNoCost, { is_available: true })).body.code === "item_not_listed");
+      const both = await p(superA, kA, dNoCost, { is_listed: true, is_available: true, vendor_cost: null });
+      check("list + switch on + clear the price in one request; null clears the override back to the default (here none)", both.body.item.is_listed === true && both.body.item.is_available === true && both.body.item.vendor_cost_override === null && both.body.item.vendor_cost === null);
       await p(opsA, kA, dNoCost, { is_available: false });
 
       // --- menu_off_count on the kitchen list
       const list = await call(supA, "GET", "/admin/restaurants?limit=100");
       const rowKA = list.body.restaurants.find((r) => r.id === kA), rowKB = list.body.restaurants.find((r) => r.id === kB);
-      check("GET /admin/restaurants rows carry menu_off_count (A: Y + NoCost off = 2; B: NoCost has no row = 1)", rowKA && rowKA.menu_off_count === 2 && rowKB && rowKB.menu_off_count === 1);
+      check("GET /admin/restaurants rows carry menu_listed_count and menu_off_count = LISTED dishes switched off (A: 3 listed, Y + NoCost off = 2; B: 2 listed, 0 off; unlisted dishes count as neither)", rowKA && rowKA.menu_listed_count === 3 && rowKA.menu_off_count === 2 && rowKB && rowKB.menu_listed_count === 2 && rowKB.menu_off_count === 0);
 
       // --- the money: placement snapshot uses the routed kitchen's price
       const [custId] = await db("users").insert({ name: "Menu Customer", phone: "8000075001", wallet_balance: 0 });
@@ -6627,6 +6628,137 @@ async function main() {
     } finally {
       webPush.sender.send = realSend;
       for (const [k, v] of [["WEB_PUSH_PUBLIC_KEY", savedEnv.pub], ["WEB_PUSH_PRIVATE_KEY", savedEnv.priv], ["WEB_PUSH_SUBJECT", savedEnv.sub]]) { if (v === undefined) delete process.env[k]; else process.env[k] = v; }
+      await new Promise((resolve) => server.close(resolve));
+    }
+  }
+
+  console.log("\n--- Test 77: Two-layer kitchen menu: admin LISTS dishes (is_listed), the kitchen switches its listed dishes on/off; unlisted = does not exist for that kitchen ---");
+  {
+    const http = require("http");
+    const bcrypt = require("bcrypt");
+    const { signToken } = require("./src/utils/jwt");
+    const app = require("./src/app");
+    const server = await new Promise((resolve) => { const s = http.createServer(app).listen(0, () => resolve(s)); });
+    const base = `http://127.0.0.1:${server.address().port}/api/v1`;
+    const mkAdmin = async (name, role) => {
+      const [id] = await db("admins").insert({ name, email: `${name.replace(/\s/g, "")}@layers.test`, password_hash: await bcrypt.hash("a-long-password-1", 4), role });
+      return { id, token: signToken({ id, type: "admin" }) };
+    };
+    const superA = await mkAdmin("Layer Super", "super_admin");
+    const opsA = await mkAdmin("Layer Ops", "ops");
+    const supA = await mkAdmin("Layer Support", "support");
+    const call = async (who, method, p, body) => {
+      const r = await fetch(base + p, { method, headers: { ...(who ? { Authorization: `Bearer ${who.token}` } : {}), ...(body !== undefined ? { "Content-Type": "application/json" } : {}) }, body: body !== undefined ? JSON.stringify(body) : undefined });
+      const text = await r.text();
+      let json = null; try { json = JSON.parse(text); } catch { /* none */ }
+      return { status: r.status, body: json, text };
+    };
+    const otherRiders = await db("riders").select("id", "status");
+    try {
+      await db("riders").update({ status: "inactive" });
+      await db("riders").insert({ name: "Layer Rider", phone: "8500000077", status: "active", last_known_lat: 23.85, last_known_lng: 89.75, wallet_balance: 0 });
+      const LAT = 23.85, LNG = 89.75;
+      const [cat] = await db("categories").insert({ name: "Layer Cat" });
+      const [cat2] = await db("categories").insert({ name: "Layer Cat Two" });
+      const mkDish = async (name, c = cat, extra = {}) => (await db("items").insert({ category_id: c, name, price: 100, vendor_cost: 60, created_by_type: "admin", ...extra }))[0];
+      const dOn = await mkDish("Layer Dish On"), dUnlisted = await mkDish("Layer Dish Unlisted"), dNoRow = await mkDish("Layer Dish NoRow"), dOff = await mkDish("Layer Dish Off");
+      const dOnly2 = await mkDish("Layer Dish Only Unlisted", cat2);
+      const mkKitchen = async (name, phone, dLat, cats) => {
+        const [id] = await db("restaurants").insert({ name, phone, address: "Newtown", lat: LAT + dLat, lng: LNG, radius_km: 5, status: "active" });
+        for (const c of cats) await db("restaurant_categories").insert({ restaurant_id: id, category_id: c });
+        return id;
+      };
+      const K = await mkKitchen("Layer Kitchen", "8700077001", 0.003, [cat, cat2]);
+      const row = (k, item, listed, on) => db("restaurant_items").insert({ restaurant_id: k, item_id: item, is_listed: listed, is_available: on });
+      await row(K, dOn, true, true); await row(K, dUnlisted, false, true); await row(K, dOff, true, false); await row(K, dOnly2, false, true); // dNoRow: no row at all
+      const kTok = { token: signToken({ id: K, type: "restaurant" }) };
+      const menu = async () => Object.fromEntries((await call(supA, "GET", `/admin/restaurants/${K}/menu`)).body.items.map((i) => [i.name, i]));
+      const kitchenMenu = async () => Object.fromEntries((await call(kTok, "GET", "/restaurants/me/menu")).body.items.map((i) => [i.name, i]));
+      const p = (who, item, body) => call(who, "PATCH", `/admin/restaurants/${K}/menu/${item}`, body);
+      const [custId] = await db("users").insert({ name: "Layer Customer", phone: "8000077001", wallet_balance: 0 });
+      const custTok = { token: signToken({ id: custId, type: "customer" }) };
+      check("the column defaults to NOT listed for a new row", (await db.raw("SELECT COLUMN_DEFAULT d FROM information_schema.COLUMNS WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = 'restaurant_items' AND COLUMN_NAME = 'is_listed'"))[0][0].d === "0");
+
+      // --- admin GET: is_listed per dish (no row = not listed)
+      let a = await menu();
+      check("admin menu: is_listed true for listed rows, false for an unlisted row and for a dish with no row; the item set is unchanged", a["Layer Dish On"].is_listed === true && a["Layer Dish Off"].is_listed === true && a["Layer Dish Unlisted"].is_listed === false && a["Layer Dish NoRow"].is_listed === false && Object.keys(a).length === 5);
+
+      // --- admin PATCH is_listed
+      check("support cannot list (403 forbidden_role); is_listed must be a real boolean (400)", (await p(supA, dNoRow, { is_listed: true })).body.code === "forbidden_role" && (await p(opsA, dNoRow, { is_listed: "yes" })).status === 400 && (await p(opsA, dNoRow, { is_listed: 1 })).status === 400);
+      const listNew = await p(opsA, dNoRow, { is_listed: true });
+      const rowNew = await db("restaurant_items").where({ restaurant_id: K, item_id: dNoRow }).first();
+      check("listing a dish with no row creates it listed and switched OFF (the kitchen switches it on)", listNew.status === 200 && listNew.body.item.is_listed === true && listNew.body.item.is_available === false && rowNew.is_listed === 1 && rowNew.is_available === 0);
+      check("admin on/off works on a listed dish (backup) ...", (await p(opsA, dNoRow, { is_available: true })).body.item.is_available === true && (await p(opsA, dNoRow, { is_available: false })).body.item.is_available === false);
+      const bad = await p(opsA, dUnlisted, { is_available: false });
+      check("... but on an unlisted dish -> 400 item_not_listed, nothing changed", bad.status === 400 && bad.body.code === "item_not_listed" && (await db("restaurant_items").where({ restaurant_id: K, item_id: dUnlisted }).first()).is_available === 1);
+      const both = await p(opsA, dUnlisted, { is_listed: true, is_available: false });
+      check("listing and switching off in ONE request is fine", both.status === 200 && both.body.item.is_listed === true && both.body.item.is_available === false);
+      await p(opsA, dUnlisted, { is_listed: false });
+      await p(superA, dOn, { vendor_cost: 66 });
+
+      // --- the kitchen's own menu: listed dishes only
+      let km = await kitchenMenu();
+      check("the kitchen's menu holds only LISTED dishes (On, Off, NoRow now listed); the unlisted ones are not there", km["Layer Dish On"] && km["Layer Dish Off"] && km["Layer Dish NoRow"] && !km["Layer Dish Unlisted"] && !km["Layer Dish Only Unlisted"]);
+      check("and it never shows vendor cost or is_listed internals it should not", !/vendor_cost/.test(JSON.stringify(km)));
+
+      // --- the kitchen's on/off endpoint: only listed dishes
+      const sw = (item, on) => call(kTok, "PATCH", `/restaurants/${K}/items/${item}/availability`, { is_available: on });
+      const swOff = await sw(dOn, false), swOn = await sw(dOn, true);
+      check("the kitchen switches a listed dish off and on -> 200", swOff.status === 200 && swOn.status === 200 && (await db("restaurant_items").where({ restaurant_id: K, item_id: dOn }).first()).is_available === 1);
+      const swUnlisted = await sw(dUnlisted, false), swNoRow = await sw(dOnly2, true);
+      const mkMissing = await mkDish("Layer Dish Brand New");
+      const rowMissing = await sw(mkMissing, true);
+      check("an unlisted dish (row or no row) cannot be switched: 400 item_not_listed, and no row is created", swUnlisted.status === 400 && swUnlisted.body.code === "item_not_listed" && swNoRow.body.code === "item_not_listed" && rowMissing.body.code === "item_not_listed" && !(await db("restaurant_items").where({ restaurant_id: K, item_id: mkMissing }).first()));
+
+      // --- unlisted = does not exist for the kitchen: routing, catalog, search, deals
+      const catalog = async () => (await call(null, "GET", `/categories/${cat}/items?lat=${LAT}&lng=${LNG}`)).body.items;
+      let items = Object.fromEntries((await catalog()).map((i) => [i.name, i]));
+      check("category dish list: a listed + on dish is available; a listed + off dish is item_disabled; an UNLISTED dish is not listed at all (like 'no kitchen has it')", items["Layer Dish On"].available === true && items["Layer Dish Off"].available === false && items["Layer Dish Off"].unavailable_reason === "item_disabled" && !items["Layer Dish Unlisted"]);
+      await db("items").where({ id: dUnlisted }).update({ offer_price: 80 });
+      const q = (item) => call(custTok, "POST", "/cart/quote", { items: [{ item_id: item, quantity: 1 }], delivery_lat: LAT, delivery_lng: LNG });
+      const qOn = await q(dOn), qUnlisted = await q(dUnlisted);
+      check("quote: a listed + on dish routes to the kitchen; an unlisted dish (even with is_available = 1 on its row) cannot be ordered", qOn.body.clubbable === true && qUnlisted.body.valid === false && qUnlisted.body.clubbable === false);
+      const oUnlisted = await call(custTok, "POST", "/orders", { items: [{ item_id: dUnlisted, quantity: 1 }], delivery_lat: LAT, delivery_lng: LNG, delivery_address: "Layer St", payment_method: "cod" });
+      check("POST /orders refuses an unlisted dish (409 no kitchen)", oUnlisted.status === 409);
+      const names = (r) => (r.body.items || []).map((i) => i.name);
+      const search = await call(null, "GET", `/items/search?q=Layer&lat=${LAT}&lng=${LNG}`);
+      const popular = await call(null, "GET", `/items/popular?lat=${LAT}&lng=${LNG}`);
+      const deals = await call(null, "GET", `/items/deals?lat=${LAT}&lng=${LNG}`);
+      check("search / popular / deals never show an unlisted dish (the unlisted one even has an offer running)", names(search).includes("Layer Dish On") && !names(search).includes("Layer Dish Unlisted") && !names(popular).includes("Layer Dish Unlisted") && !names(deals).includes("Layer Dish Unlisted"));
+      const cats = (await call(null, "GET", `/categories?lat=${LAT}&lng=${LNG}`)).body.categories.map((c) => c.id);
+      check("a category whose only dishes are unlisted is missing from the location-filtered category list; the one with a listed dish is there", cats.includes(cat) && !cats.includes(cat2));
+      await p(opsA, dOnly2, { is_listed: true });
+      await sw(dOnly2, true);
+      const cats2 = (await call(null, "GET", `/categories?lat=${LAT}&lng=${LNG}`)).body.categories.map((c) => c.id);
+      check("listing the dish (and the kitchen switching it on) brings the category back", cats2.includes(cat2));
+
+      // --- unlisting keeps the row; relisting restores the kitchen's choice and price
+      await sw(dOn, false);
+      await p(opsA, dOn, { is_listed: false });
+      const kept = await db("restaurant_items").where({ restaurant_id: K, item_id: dOn }).first();
+      check("unlisting keeps the row (on/off choice and the kitchen's price)", kept.is_listed === 0 && kept.is_available === 0 && Number(kept.vendor_cost) === 66 && !(await kitchenMenu())["Layer Dish On"]);
+      const relist = await p(opsA, dOn, { is_listed: true });
+      check("relisting restores the previous on/off choice and price", relist.body.item.is_listed === true && relist.body.item.is_available === false && relist.body.item.vendor_cost === 66 && (await kitchenMenu())["Layer Dish On"].is_available === false);
+      await sw(dOn, true);
+
+      // --- a kitchen's own new dish: not listed until an admin prices it, then auto-listed
+      const created = await call(kTok, "POST", "/items", { category_id: cat, name: "Layer Kitchen Own Dish" });
+      const ownId = created.body.item.id;
+      const ownRow = await db("restaurant_items").where({ restaurant_id: K, item_id: ownId }).first();
+      check("a kitchen-created dish: its stock row is NOT listed yet, but the kitchen still sees it (awaiting a price)", created.status === 201 && ownRow.is_listed === 0 && ownRow.is_available === 1 && (await kitchenMenu())["Layer Kitchen Own Dish"].awaiting_price === true);
+      const priced = await call(opsA, "PATCH", `/items/${ownId}`, { price: 120, vendor_cost: 70 });
+      const ownAfter = await db("restaurant_items").where({ restaurant_id: K, item_id: ownId }).first();
+      check("the admin sets the price -> the dish is auto-listed for the creating kitchen, its existing on/off value kept", priced.status === 200 && ownAfter.is_listed === 1 && ownAfter.is_available === 1 && (await kitchenMenu())["Layer Kitchen Own Dish"].awaiting_price === false);
+      const created2 = await call(kTok, "POST", "/items", { category_id: cat, name: "Layer Kitchen Own Dish Two" });
+      await db("restaurant_items").where({ restaurant_id: K, item_id: created2.body.item.id }).delete();
+      await call(opsA, "PATCH", `/items/${created2.body.item.id}`, { price: 90, vendor_cost: 50 });
+      const own2 = await db("restaurant_items").where({ restaurant_id: K, item_id: created2.body.item.id }).first();
+      check("with no existing row the auto-list creates it listed and switched OFF", own2 && own2.is_listed === 1 && own2.is_available === 0);
+      const adminDish = await mkDish("Layer Admin Dish Not Kitchen Made", cat, { awaiting_price: true, is_active: false });
+      await call(opsA, "PATCH", `/items/${adminDish}`, { price: 100 });
+      check("pricing a dish that no kitchen created lists nothing for anyone", (await db("restaurant_items").where({ item_id: adminDish })).length === 0);
+    } finally {
+      for (const r of otherRiders) await db("riders").where({ id: r.id }).update({ status: r.status });
       await new Promise((resolve) => server.close(resolve));
     }
   }
