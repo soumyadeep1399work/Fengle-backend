@@ -4,6 +4,7 @@ const payment = require("../services/payment.service");
 const wallet = require("../services/wallet.service");
 const { notifyLater } = require("../services/push.service");
 const orderPush = require("../services/orderNotifications.service");
+const adminWebPush = require("../services/adminWebPush.service");
 
 /**
  * GET /payments/methods
@@ -99,7 +100,10 @@ async function chargeCard(req, res) {
 
   await db("orders").where({ id: order.id }).update({ payment_status: "paid" });
   const updated = await db("orders").where({ id: order.id }).first();
-  if (updated.status === "placed") notifyLater(() => orderPush.newOrderForRestaurant(order.id)); // now visible to the kitchen
+  if (updated.status === "placed") {
+    notifyLater(() => orderPush.newOrderForRestaurant(order.id)); // now visible to the kitchen
+    adminWebPush.notifyNewOrder(order.id); // and a real order for the admins (dev-stub card path)
+  }
   res.json({ order: stripInternalOrderFields(updated), payment: { status: "captured", dev_stub: true } });
 }
 

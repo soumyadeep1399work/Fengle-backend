@@ -4,6 +4,7 @@ const { effectivePrice } = require("../utils/pricing");
 const riderPay = require("../services/riderPay.service");
 const shipping = require("../services/shippingRules.service");
 const restaurantPayable = require("../services/restaurantPayable.service");
+const adminWebPush = require("../services/adminWebPush.service");
 const { stripInternalOrderFields, stripInternalLineFields } = require("../utils/orderPrivacy");
 const db = require("../config/db");
 const routing = require("../services/routing.service");
@@ -195,7 +196,7 @@ async function placeOrder(req, res) {
     });
     const result = await withPaymentOrder(order, payment_method);
     if (result.error) return res.status(result.status).json({ error: result.error });
-    notifyRestaurantIfVisible(result.order);
+    announceNewOrder(result.order);
     const responseOrder = { ...withCancelInfo(result.order), ...customerDetails.forCustomer(result.order) }; // the customer gets their own delivery details back
     if (couponError) responseOrder.couponError = couponError; // order still placed — an invalid code just doesn't discount it
     return res.status(201).json({ ...result, order: responseOrder });
@@ -221,7 +222,7 @@ async function placeOrder(req, res) {
         }
         results.push(result);
       }
-      results.forEach((r) => notifyRestaurantIfVisible(r.order));
+      results.forEach((r) => announceNewOrder(r.order));
       return res.status(201).json({
         message: coupon_code
           ? "These items are being sent as two separate orders since no single kitchen could prepare both. The coupon could not be applied to a split order."
@@ -426,6 +427,13 @@ function notifyRestaurantIfVisible(order) {
   if (orderPush.isVisibleToRestaurant(order)) notifyLater(() => orderPush.newOrderForRestaurant(order.id));
 }
 
+// A brand-new order (placement only, never a re-route): the kitchen if it can already see it, and the admins' browser push. Online orders announce
+// themselves later, from the single paid transition (confirmPayment / webhook / dev card stub).
+function announceNewOrder(order) {
+  notifyRestaurantIfVisible(order);
+  if (orderPush.isVisibleToRestaurant(order)) adminWebPush.notifyNewOrder(order.id);
+}
+
 /**
  * Undoes a successful wallet debit for one order in a clubbed-fallback split
  * when its sibling order's payment fails — keeps the pair atomic from the
@@ -490,6 +498,7 @@ async function confirmPayment(req, res) {
   // it (not `changed`) or the order isn't `placed` (e.g. cancelled+refunded).
   if (changed && order.status === "placed") {
     notifyLater(() => orderPush.newOrderForRestaurant(order.id));
+    adminWebPush.notifyNewOrder(order.id); // now a real order: tell the admins (once: only the call that flipped it to paid gets here)
   }
 
   const finalStatus = await db("orders").where({ id }).select("payment_status").first();

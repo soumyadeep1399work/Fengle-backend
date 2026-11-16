@@ -3,6 +3,7 @@ const payment = require("../services/payment.service");
 const wallet = require("../services/wallet.service");
 const { notifyLater } = require("../services/push.service");
 const orderPush = require("../services/orderNotifications.service");
+const adminWebPush = require("../services/adminWebPush.service");
 
 const UNPAID = ["pending", "failed"];
 
@@ -47,7 +48,10 @@ async function recordCapturedPayment(razorpayOrderId, razorpayPaymentId) {
   if (!changed) return "already_settled";
 
   // Paid now, so the kitchen can see it — same as confirmPayment.
-  if (order.status === "placed") notifyLater(() => orderPush.newOrderForRestaurant(order.id));
+  if (order.status === "placed") {
+    notifyLater(() => orderPush.newOrderForRestaurant(order.id));
+    adminWebPush.notifyNewOrder(order.id); // a real order now (only the call that flipped it to paid gets here, so verify + webhook never both send)
+  }
   return "marked_paid";
 }
 

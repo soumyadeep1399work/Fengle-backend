@@ -6763,6 +6763,130 @@ async function main() {
     }
   }
 
+  console.log("\n--- Test 78: Admin Web Push for NEW ORDERS: once per real order (COD / credits at placement, online only once paid), never for re-routes or abandoned checkouts ---");
+  {
+    const bcrypt = require("bcrypt");
+    const webPush = require("./src/services/adminWebPush.service");
+    const devtools = require("./src/services/devtools.service");
+    const { recordCapturedPayment } = require("./src/controllers/razorpayWebhook.controller");
+    await db("admin_push_subscriptions").delete(); // Test 76 left its browsers subscribed; this test counts pushes to ONE admin browser
+    const [adminId] = await db("admins").insert({ name: "Order Push Admin", email: "orderpush@webpush.test", password_hash: await bcrypt.hash("a-long-password-1", 4), role: "ops" });
+    await db("admin_push_subscriptions").insert({ admin_id: adminId, endpoint: "https://fcm.googleapis.com/fcm/send/order-push-test", p256dh: "p256dh-x", auth: "auth-x" });
+    const keys = require("web-push").generateVAPIDKeys();
+    const savedEnv = { pub: process.env.WEB_PUSH_PUBLIC_KEY, priv: process.env.WEB_PUSH_PRIVATE_KEY };
+    const realSend = webPush.sender.send;
+    const sent = [];
+    let behaviour = () => {};
+    webPush.sender.send = async (sub, body, options) => { behaviour(); sent.push({ payload: JSON.parse(body), options }); return { statusCode: 201 }; };
+    const flush = () => new Promise((resolve) => setTimeout(resolve, 300));
+    const otherRiders = await db("riders").select("id", "status");
+    try {
+      process.env.WEB_PUSH_PUBLIC_KEY = keys.publicKey; process.env.WEB_PUSH_PRIVATE_KEY = keys.privateKey;
+      await db("riders").update({ status: "inactive" });
+      await db("riders").insert({ name: "Order Push Rider", phone: "8500000078", status: "active", last_known_lat: 23.95, last_known_lng: 89.85, wallet_balance: 0 });
+      const LAT = 23.95, LNG = 89.85;
+      const [cat] = await db("categories").insert({ name: "Order Push Cat" });
+      const [dish] = await db("items").insert({ category_id: cat, name: "Order Push Dish", price: 100, vendor_cost: 60, created_by_type: "admin" });
+      const mkKitchen = async (name, phone, dLat) => {
+        const [id] = await db("restaurants").insert({ name, phone, address: "Newtown", lat: LAT + dLat, lng: LNG, radius_km: 5, status: "active" });
+        await db("restaurant_categories").insert({ restaurant_id: id, category_id: cat });
+        await db("restaurant_items").insert({ restaurant_id: id, item_id: dish, is_listed: true, is_available: true });
+        return id;
+      };
+      const kA = await mkKitchen("Order Push Kitchen A", "8700078001", 0.003);
+      const kB = await mkKitchen("Order Push Kitchen B", "8700078002", 0.006);
+      const [custId] = await db("users").insert({ name: "Order Push Customer", phone: "8000078001", wallet_balance: 0 });
+      await devtools.addCredit("8000078001", 1000);
+      const auth = { id: custId, type: "customer" };
+      const place = async (method, qty = 2) => {
+        const r = fakeRes();
+        await orderController.placeOrder(fakeReq({ items: [{ item_id: dish, quantity: qty }], delivery_lat: LAT, delivery_lng: LNG, delivery_address: "12 Secret Lane, Flat 4B, Newtown", delivery_landmark: "Behind the temple", payment_method: method }, {}, auth), r);
+        return { res: r, id: r.body && r.body.order && r.body.order.id };
+      };
+      const confirm = async (id) => { const r = fakeRes(); await orderController.confirmPayment(fakeReq({ razorpay_payment_id: `pay_op_${id}`, razorpay_signature: "dev-stub" }, { id: String(id) }, auth), r); return r; };
+      const orderRow = (id) => db("orders").where({ id }).first();
+
+      // --- COD: at placement
+      sent.length = 0;
+      const cod = await place("cod", 2);
+      await flush();
+      const total = Number((await orderRow(cod.id)).grand_total);
+      const fmt = (n) => `₹${Number(n).toFixed(2).replace(/\.00$/, "")}`;
+      check("COD order: ONE push at placement to the admin's browser", cod.res.statusCode === 201 && sent.length === 1);
+      const p0 = sent[0] && sent[0].payload;
+      check("title 'New order #<id> · ₹<total>', body '<kitchen> · <n> items · COD', url /orders/<id>, tag order-<id>", p0.title === `New order #${cod.id} · ${fmt(total)}` && p0.body === "Order Push Kitchen A · 2 items · COD" && p0.url === `/orders/${cod.id}` && p0.tag === `order-${cod.id}` && Object.keys(p0).sort().join() === "body,tag,title,url");
+      check("TTL about 1 hour, urgency high", sent[0].options.TTL === 3600 && sent[0].options.urgency === "high");
+      const otp = (await orderRow(cod.id)).delivery_otp;
+      check("no customer phone, address, landmark or delivery code in the payload", !/8000078001|Secret Lane|Flat 4B|temple|Order Push Customer/.test(JSON.stringify(p0)) && !JSON.stringify(p0).includes(String(otp)) );
+      const one = await place("cod", 1);
+      await flush();
+      check("a single item reads '1 item'", sent[sent.length - 1].payload.body === "Order Push Kitchen A · 1 item · COD");
+
+      // --- a reject-cascade to another kitchen is NOT a new order
+      sent.length = 0;
+      const rej = fakeRes();
+      await orderController.rejectOrder(fakeReq({}, { id: String(cod.id) }, { id: kA, type: "restaurant" }), rej);
+      await flush();
+      check("kitchen A rejects, the order re-routes to B: NO new admin push", rej.body.reassigned === true && (await orderRow(cod.id)).restaurant_id === kB && sent.length === 0);
+
+      // --- Fengle credits: paid at placement
+      sent.length = 0;
+      const wal = await place("wallet", 1);
+      await flush();
+      check("a Fengle-credits order is announced at placement (it is paid then)", wal.res.statusCode === 201 && sent.length === 1 && /· Fengle credits$/.test(sent[0].payload.body));
+
+      // --- online: nothing until paid, then exactly once whichever confirms first
+      sent.length = 0;
+      const upi = await place("upi", 2);
+      await flush();
+      check("an UPI order awaiting payment: NO push (an unpaid / abandoned checkout is not an order)", upi.res.statusCode === 201 && (await orderRow(upi.id)).payment_status === "pending" && sent.length === 0);
+      const c1 = await confirm(upi.id);
+      await flush();
+      check("payment confirmed (signature verify): ONE push, '... · UPI'", c1.body.payment_status === "paid" && sent.length === 1 && sent[0].payload.title.startsWith(`New order #${upi.id} · `) && /· UPI$/.test(sent[0].payload.body));
+      await recordCapturedPayment((await orderRow(upi.id)).razorpay_order_id, "pay_webhook_after_confirm");
+      await confirm(upi.id);
+      await flush();
+      check("the webhook and a repeat confirm afterwards do NOT send a second one", sent.length === 1);
+
+      sent.length = 0;
+      const upi2 = await place("upi", 1);
+      const hook = await recordCapturedPayment((await orderRow(upi2.id)).razorpay_order_id, "pay_webhook_first");
+      await flush();
+      check("the webhook marks it paid first: ONE push", hook === "marked_paid" && sent.length === 1 && sent[0].payload.tag === `order-${upi2.id}`);
+      await confirm(upi2.id);
+      await recordCapturedPayment((await orderRow(upi2.id)).razorpay_order_id, "pay_webhook_again");
+      await flush();
+      check("a later confirm / a duplicate webhook delivery send nothing more", sent.length === 1);
+
+      // --- an unpaid order cancelled, money arriving late: refunded, no order alert
+      sent.length = 0;
+      const upi3 = await place("upi", 1);
+      await db("orders").where({ id: upi3.id }).update({ status: "cancelled", cancelled_at: new Date() });
+      const late = await recordCapturedPayment((await orderRow(upi3.id)).razorpay_order_id, "pay_late_capture_op");
+      await flush();
+      check("payment arriving after the order was cancelled is refunded and sends NO order alert", late === "refunded_cancelled_order" && sent.length === 0);
+
+      // --- failures never touch order placement
+      behaviour = () => { throw new Error("push service exploded"); };
+      sent.length = 0;
+      const boom = await place("cod", 1);
+      await flush();
+      check("a push-service failure never fails or delays the order (201, order stored)", boom.res.statusCode === 201 && (await orderRow(boom.id)).status === "placed");
+      behaviour = () => {};
+
+      // --- switched off
+      delete process.env.WEB_PUSH_PUBLIC_KEY; delete process.env.WEB_PUSH_PRIVATE_KEY;
+      sent.length = 0;
+      const off = await place("cod", 1);
+      await flush();
+      check("with no VAPID keys nothing is sent and the order is placed normally", off.res.statusCode === 201 && sent.length === 0);
+    } finally {
+      webPush.sender.send = realSend;
+      for (const [k, v] of [["WEB_PUSH_PUBLIC_KEY", savedEnv.pub], ["WEB_PUSH_PRIVATE_KEY", savedEnv.priv]]) { if (v === undefined) delete process.env[k]; else process.env[k] = v; }
+      for (const r of otherRiders) await db("riders").where({ id: r.id }).update({ status: r.status });
+    }
+  }
+
   console.log(`\n=== ${pass} passed, ${fail} failed ===`);
   process.exit(fail > 0 ? 1 : 0);
 }

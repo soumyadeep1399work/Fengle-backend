@@ -11,7 +11,8 @@ const push = require("./push.service");
  * endpoint answers null. The payload carries only a short preview (title, body <= 80 chars of the message, url, tag), no other personal data.
  */
 
-const TTL_SECONDS = 24 * 60 * 60;
+const TTL_SECONDS = 24 * 60 * 60; // support alerts
+const ORDER_TTL_SECONDS = 60 * 60; // a stale new-order alert is useless
 const PREVIEW_CHARS = 80;
 const MAX_ENDPOINT = 700;
 
@@ -75,13 +76,13 @@ async function countFor(adminId) {
 
 // ---- sending ----------------------------------------------------------------
 /** Sends one payload to a list of subscription rows. 404 / 410 = the browser is gone: delete the row. Never throws. Returns { sent, failed }. */
-async function deliver(rows, payload) {
+async function deliver(rows, payload, { ttl = TTL_SECONDS } = {}) {
   const body = JSON.stringify(payload);
   let sent = 0;
   let failed = 0;
   await Promise.all(rows.map(async (row) => {
     try {
-      await sender.send({ endpoint: row.endpoint, keys: { p256dh: row.p256dh, auth: row.auth } }, body, { TTL: TTL_SECONDS, urgency: "high" });
+      await sender.send({ endpoint: row.endpoint, keys: { p256dh: row.p256dh, auth: row.auth } }, body, { TTL: ttl, urgency: "high" });
       sent += 1;
       await db("admin_push_subscriptions").where({ id: row.id }).update({ last_success_at: new Date() });
     } catch (err) {
@@ -94,10 +95,10 @@ async function deliver(rows, payload) {
 }
 
 /** Every subscription of every ACTIVE admin (all roles). */
-async function sendToAllAdmins(payload) {
+async function sendToAllAdmins(payload, opts) {
   if (!configured()) return { sent: 0, failed: 0 };
   const rows = await db("admin_push_subscriptions as s").join("admins as a", "a.id", "s.admin_id").where("a.is_active", true).select("s.*");
-  return deliver(rows, payload);
+  return deliver(rows, payload, opts);
 }
 
 /** The test button: only the CURRENT admin's browsers. */
@@ -161,7 +162,36 @@ function notifyPartnerReply(ticket, message) {
   }));
 }
 
+const PAYMENT_LABEL = { cod: "COD", upi: "UPI", card: "Card", netbanking: "Net banking", wallet: "Fengle credits" };
+const rupees = (n) => `₹${Number(n).toFixed(2).replace(/\.00$/, "")}`;
+
+/**
+ * A NEW ORDER, announced once, the moment it becomes a real order: COD / Fengle-credits orders at placement, online (UPI / card) orders only after
+ * the payment is confirmed. The callers fire it exactly where the kitchen is told (placement, confirm-payment, the Razorpay webhook, the dev card
+ * stub), and each of those paths only reaches it on the single transition that flips the order to paid (a conditional update), so verify + webhook
+ * can never both send. NOT called for a reject-cascade to another kitchen or any re-assignment. Re-checks the order is real and not cancelled.
+ * Payload: no customer phone, address or delivery code; TTL 1 hour.
+ */
+function notifyNewOrder(orderId) {
+  if (!configured()) return;
+  push.notifyLater(async () => {
+    const o = await db("orders").where({ id: orderId }).first("id", "status", "grand_total", "payment_method", "payment_status", "restaurant_id");
+    if (!o || o.status === "cancelled") return;
+    if (o.payment_method !== "cod" && o.payment_status !== "paid") return; // an unpaid / abandoned online checkout is not an order yet
+    const kitchen = o.restaurant_id ? await db("restaurants").where({ id: o.restaurant_id }).first("name") : null;
+    const { n } = await db("order_items").where({ order_id: o.id, status: "confirmed" }).sum({ n: "quantity" }).first();
+    const items = Number(n || 0);
+    await sendToAllAdmins({
+      title: `New order #${o.id} · ${rupees(o.grand_total)}`,
+      body: `${(kitchen && kitchen.name) || "Finding a kitchen"} · ${items} item${items === 1 ? "" : "s"} · ${PAYMENT_LABEL[o.payment_method] || o.payment_method}`,
+      url: `/orders/${o.id}`,
+      tag: `order-${o.id}`,
+    }, { ttl: ORDER_TTL_SECONDS });
+  });
+}
+
 module.exports = {
+  notifyNewOrder, ORDER_TTL_SECONDS,
   sender, configured, publicKey, endpointAllowed, validateSubscription, subscribe, unsubscribe, countFor, deliver, sendToAllAdmins, sendToAdmin, preview,
   notifyNewCustomerTicket, notifyNewPartnerTicket, notifyPartnerReply, TTL_SECONDS, PREVIEW_CHARS,
 };
