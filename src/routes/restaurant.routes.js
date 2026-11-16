@@ -1,6 +1,7 @@
 const express = require("express");
 const { requireAuth, requireRole } = require("../middleware/auth.middleware");
 const restaurantController = require("../controllers/restaurant.controller");
+const adminKitchenMenu = require("../controllers/adminKitchenMenu.controller");
 
 const router = express.Router();
 
@@ -17,5 +18,8 @@ router.post("/:id/categories", requireAuth(["admin"]), staff, restaurantControll
 router.delete("/:id/categories/:categoryId", requireAuth(["admin"]), staff, restaurantController.removeRestaurantCategory);
 router.get("/:id/agreement-selfie", requireAuth(["admin"]), restaurantController.getRestaurantAgreementSelfie);
 router.post("/:id/verification", requireAuth(["admin"]), staff, restaurantController.reviewRestaurantVerification);
+// A kitchen's menu on the admin kitchen page: read = every admin role; on/off + the per-kitchen price Fengle pays = super_admin + ops.
+router.get("/:id/menu", requireAuth(["admin"]), adminKitchenMenu.getMenu);
+router.patch("/:id/menu/:itemId", requireAuth(["admin"]), staff, adminKitchenMenu.updateMenuItem);
 
 module.exports = router;

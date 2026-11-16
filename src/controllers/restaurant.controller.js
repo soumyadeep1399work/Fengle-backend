@@ -1,4 +1,5 @@
 const db = require("../config/db");
+const { menuOffCounts } = require("./adminKitchenMenu.controller");
 const { normalizeCategoryName, findSimilar, validateCategoryName } = require("../utils/categoryName");
 const categoryService = require("../services/category.service");
 const { paginationParams } = require("../utils/pagination");
@@ -84,10 +85,12 @@ async function listRestaurants(req, res) {
   const orderCountRows = ids.length ? await db("orders").whereIn("restaurant_id", ids).select("restaurant_id").count({ n: "*" }).groupBy("restaurant_id") : [];
   const orderCountById = Object.fromEntries(orderCountRows.map((r) => [r.restaurant_id, Number(r.n)]));
   const docSummaries = await partnerDocuments.summariesFor("restaurant", ids);
+  const menuOff = await menuOffCounts(ids); // dishes switched off per kitchen
 
   res.json({
     restaurants: restaurants.map((r) => ({
       ...presentHours(r), hasAgreementSelfie: !!r.hasAgreementSelfie, has_bank_account: !!r.has_bank_account, order_count: orderCountById[r.id] || 0, documents: docSummaries.get(Number(r.id)),
+      menu_off_count: menuOff.get(Number(r.id)) || 0,
     })),
     page, limit, total: Number(total),
   });

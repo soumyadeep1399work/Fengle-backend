@@ -1537,6 +1537,8 @@ async function main() {
         ["POST", "/admin/orders/999999/cancel", {}, ALL],
         ["POST", "/admin/orders/999999/reassign-rider", {}, STAFF],
         ["POST", "/admin/orders/999999/mark-delivered", {}, STAFF],
+        ["PATCH", "/admin/restaurants/999999/menu/999999", {}, STAFF],
+        ["GET", "/admin/restaurants/999999/menu", null, ALL],
         ["POST", "/admin/restaurants", {}, STAFF],
         ["PATCH", "/admin/restaurants/999999", {}, STAFF],
         ["POST", "/admin/restaurants/999999/categories", {}, STAFF],
@@ -6355,6 +6357,136 @@ async function main() {
       const online = await call(superA, "POST", path(oP), { reason: "Rider could not reach the customer for the code" });
       const p1 = await get(oP);
       check("picked_up + online order: delivered by super_admin, no cod amount needed, no cash debit, payout frozen", online.status === 200 && p1.status === "delivered" && p1.payment_status === "paid" && p1.delivered_override_by_admin_id === superA.id && (await db("wallet_ledger").where({ related_order_id: oP, reason: "cod_collected" })).length === 0 && p1.rider_payout !== null);
+    } finally {
+      for (const r of otherRiders) await db("riders").where({ id: r.id }).update({ status: r.status });
+      await new Promise((resolve) => server.close(resolve));
+    }
+  }
+
+  console.log("\n--- Test 75: Admin kitchen menu: on/off per kitchen + per-kitchen vendor cost (the price Fengle pays that kitchen), snapshots, re-route ---");
+  {
+    const http = require("http");
+    const bcrypt = require("bcrypt");
+    const { signToken } = require("./src/utils/jwt");
+    const app = require("./src/app");
+    const server = await new Promise((resolve) => { const s = http.createServer(app).listen(0, () => resolve(s)); });
+    const base = `http://127.0.0.1:${server.address().port}/api/v1`;
+    const mkAdmin = async (name, role) => {
+      const [id] = await db("admins").insert({ name, email: `${name.replace(/\s/g, "")}@menu.test`, password_hash: await bcrypt.hash("a-long-password-1", 4), role });
+      return { id, token: signToken({ id, type: "admin" }) };
+    };
+    const superA = await mkAdmin("Menu Super", "super_admin");
+    const opsA = await mkAdmin("Menu Ops", "ops");
+    const supA = await mkAdmin("Menu Support", "support");
+    const call = async (who, method, p, body) => {
+      const r = await fetch(base + p, { method, headers: { Authorization: `Bearer ${who.token}`, ...(body !== undefined ? { "Content-Type": "application/json" } : {}) }, body: body !== undefined ? JSON.stringify(body) : undefined });
+      const text = await r.text();
+      let json = null; try { json = JSON.parse(text); } catch { /* none */ }
+      return { status: r.status, body: json, text };
+    };
+    const otherRiders = await db("riders").select("id", "status");
+    try {
+      await db("riders").update({ status: "inactive" });
+      await db("riders").insert({ name: "Menu Rider", phone: "8500000075", status: "active", last_known_lat: 23.65, last_known_lng: 89.55, wallet_balance: 0 });
+
+      const LAT = 23.65, LNG = 89.55;
+      const [cat] = await db("categories").insert({ name: "Menu Cat" });
+      const [otherCat] = await db("categories").insert({ name: "Menu Other Cat" });
+      const mkDish = async (name, extra = {}) => (await db("items").insert({ category_id: cat, name, price: 100, vendor_cost: 60, created_by_type: "admin", ...extra }))[0];
+      const dX = await mkDish("Menu Dish X"), dY = await mkDish("Menu Dish Y"), dNoCost = await mkDish("Menu Dish NoCost", { vendor_cost: null });
+      const dInactive = await mkDish("Menu Dish Inactive", { is_active: false });
+      const [dElsewhere] = await db("items").insert({ category_id: otherCat, name: "Menu Dish Elsewhere", price: 100, vendor_cost: 40, created_by_type: "admin" });
+      const mkKitchen = async (name, phone, dLat) => {
+        const [id] = await db("restaurants").insert({ name, phone, address: "Newtown", lat: LAT + dLat, lng: LNG, radius_km: 5, status: "active" });
+        await db("restaurant_categories").insert({ restaurant_id: id, category_id: cat });
+        return id;
+      };
+      const kA = await mkKitchen("Menu Kitchen A", "8700075001", 0.003); // nearest
+      const kB = await mkKitchen("Menu Kitchen B", "8700075002", 0.006);
+      const carry = (k, item, on = true) => db("restaurant_items").insert({ restaurant_id: k, item_id: item, is_available: on });
+      await carry(kA, dX); await carry(kA, dY, false); await carry(kB, dX); // dNoCost: no row at A (= off)
+      await carry(kB, dY);
+      const menuOf = async (who, k) => (await call(who, "GET", `/admin/restaurants/${k}/menu`));
+      const byName = (r) => Object.fromEntries(r.body.items.map((i) => [i.name, i]));
+
+      // --- GET
+      const m0 = await menuOf(supA, kA);
+      const rows0 = byName(m0);
+      check("every admin role (support too) can read a kitchen's menu", m0.status === 200 && Array.isArray(m0.body.items));
+      check("same item set as the kitchen's own menu: live dishes of its categories incl. switched-off; not inactive, not other categories", Object.keys(rows0).sort().join() === "Menu Dish NoCost,Menu Dish X,Menu Dish Y" && !rows0["Menu Dish Inactive"] && !rows0["Menu Dish Elsewhere"]);
+      const x0 = rows0["Menu Dish X"];
+      check("row shape: ids, names, flags, pricing and the three cost fields", x0.item_id === dX && x0.category_id === cat && x0.category_name === "Menu Cat" && x0.is_veg === false && x0.price === 100 && x0.effective_price === 100 && x0.awaiting_price === false && x0.is_active === true && x0.is_available === true && x0.default_vendor_cost === 60 && x0.vendor_cost_override === null && x0.vendor_cost === 60);
+      check("a dish with no restaurant_items row is is_available false (routing's rule); a switched-off one too; no cost at all -> vendor_cost null", rows0["Menu Dish NoCost"].is_available === false && rows0["Menu Dish NoCost"].vendor_cost === null && rows0["Menu Dish Y"].is_available === false);
+      check("ordered by category name, then dish id", m0.body.items.map((i) => i.item_id).join() === [dX, dY, dNoCost].join());
+      check("unknown kitchen -> 404", (await menuOf(opsA, 999999)).status === 404);
+
+      // --- PATCH: roles + validation
+      const p = (who, k, item, body) => call(who, "PATCH", `/admin/restaurants/${k}/menu/${item}`, body);
+      check("support cannot change anything -> 403 forbidden_role", (await p(supA, kA, dX, { is_available: false })).body.code === "forbidden_role" && (await p(supA, kA, dX, { vendor_cost: 70 })).body.code === "forbidden_role");
+      check("neither field / non-boolean is_available -> 400", (await p(opsA, kA, dX, {})).status === 400 && (await p(opsA, kA, dX, { is_available: "yes" })).status === 400);
+      check("negative, text, too-large or NaN vendor_cost -> 400", (await p(opsA, kA, dX, { vendor_cost: -1 })).status === 400 && (await p(opsA, kA, dX, { vendor_cost: "abc" })).status === 400 && (await p(opsA, kA, dX, { vendor_cost: 100001 })).status === 400 && (await p(opsA, kA, dX, { vendor_cost: {} })).status === 400);
+      const notIn = await p(opsA, kA, dElsewhere, { is_available: true });
+      check("a dish outside the kitchen's categories -> 400 item_not_in_kitchen_categories, nothing created", notIn.status === 400 && notIn.body.code === "item_not_in_kitchen_categories" && !(await db("restaurant_items").where({ restaurant_id: kA, item_id: dElsewhere }).first()));
+      check("unknown dish / kitchen -> 404", (await p(opsA, kA, 999999, { is_available: true })).status === 404 && (await p(opsA, 999999, dX, { is_available: true })).status === 404);
+      const x1 = await call(opsA, "GET", `/admin/restaurants/${kA}/menu`);
+      check("every refusal changed nothing", byName(x1)["Menu Dish X"].vendor_cost_override === null && byName(x1)["Menu Dish X"].is_available === true);
+
+      // --- PATCH: success
+      const on = await p(opsA, kA, dY, { is_available: true });
+      check("ops switches a dish on for THIS kitchen -> 200 { item } in the GET shape; the other kitchen is untouched", on.status === 200 && on.body.item.item_id === dY && on.body.item.is_available === true && (await db("restaurant_items").where({ restaurant_id: kB, item_id: dY }).first()).is_available === 1);
+      const off = await p(opsA, kA, dY, { is_available: false });
+      check("and off again", off.body.item.is_available === false);
+      const priced = await p(opsA, kA, dX, { vendor_cost: 70 });
+      check("ops sets this kitchen's own price: override 70, effective vendor_cost 70, the default stays 60, the other kitchen still 60", priced.status === 200 && priced.body.item.vendor_cost_override === 70 && priced.body.item.vendor_cost === 70 && priced.body.item.default_vendor_cost === 60 && byName(await menuOf(supA, kB))["Menu Dish X"].vendor_cost === 60);
+      const rowA = await db("restaurant_items").where({ restaurant_id: kA, item_id: dX }).first();
+      check("audit: updated_by_admin_id is the admin who did it", rowA.updated_by_admin_id === opsA.id && Number(rowA.vendor_cost) === 70);
+      const noRow = await p(superA, kA, dNoCost, { vendor_cost: 45 });
+      check("a price on a dish the kitchen has no row for creates the row but keeps it OFF; its cost is the kitchen's 45 though the dish default is null", noRow.status === 200 && noRow.body.item.is_available === false && noRow.body.item.vendor_cost === 45 && noRow.body.item.default_vendor_cost === null);
+      const both = await p(superA, kA, dNoCost, { is_available: true, vendor_cost: null });
+      check("both at once; null clears the override back to the default (here none)", both.body.item.is_available === true && both.body.item.vendor_cost_override === null && both.body.item.vendor_cost === null);
+      await p(opsA, kA, dNoCost, { is_available: false });
+
+      // --- menu_off_count on the kitchen list
+      const list = await call(supA, "GET", "/admin/restaurants?limit=100");
+      const rowKA = list.body.restaurants.find((r) => r.id === kA), rowKB = list.body.restaurants.find((r) => r.id === kB);
+      check("GET /admin/restaurants rows carry menu_off_count (A: Y + NoCost off = 2; B: NoCost has no row = 1)", rowKA && rowKA.menu_off_count === 2 && rowKB && rowKB.menu_off_count === 1);
+
+      // --- the money: placement snapshot uses the routed kitchen's price
+      const [custId] = await db("users").insert({ name: "Menu Customer", phone: "8000075001", wallet_balance: 0 });
+      const place = async (qty = 2) => {
+        const r = fakeRes();
+        await orderController.placeOrder(fakeReq({ items: [{ item_id: dX, quantity: qty }], delivery_lat: LAT, delivery_lng: LNG, delivery_address: "Menu St", payment_method: "cod" }, {}, { id: custId, type: "customer" }), r);
+        return r.body.order.id;
+      };
+      const o1 = await place(2);
+      const o1row = await db("orders").where({ id: o1 }).first();
+      const o1line = await db("order_items").where({ order_id: o1 }).first();
+      check("placed with kitchen A (nearest): the line snapshot is A's own 70 (not the default 60) and restaurant_payable = 70 x 2", o1row.restaurant_id === kA && Number(o1line.vendor_cost) === 70 && Number(o1row.restaurant_payable) === 140 && !o1row.payable_estimated);
+
+      // existing orders keep their snapshot when the price changes later
+      await p(opsA, kA, dX, { vendor_cost: 75 });
+      check("changing the price later does NOT rewrite the placed order", Number((await db("order_items").where({ order_id: o1 }).first()).vendor_cost) === 70 && Number((await db("orders").where({ id: o1 }).first()).restaurant_payable) === 140);
+
+      // re-route: kitchen A rejects -> B; B has its own price 90
+      await p(opsA, kB, dX, { vendor_cost: 90 });
+      const rej = fakeRes();
+      await orderController.rejectOrder(fakeReq({}, { id: String(o1) }, { id: kA, type: "restaurant" }), rej);
+      const o1b = await db("orders").where({ id: o1 }).first();
+      check("A rejects -> cascades to B: the snapshot and the payable are re-taken from B's price (90 x 2 = 180)", rej.body.reassigned === true && o1b.restaurant_id === kB && Number((await db("order_items").where({ order_id: o1 }).first()).vendor_cost) === 90 && Number(o1b.restaurant_payable) === 180);
+
+      // a kitchen without its own price falls back to the dish default
+      await p(opsA, kB, dX, { vendor_cost: null });
+      const o2 = await place(1);
+      check("placed again: A now 75 -> payable 75", Number((await db("orders").where({ id: o2 }).first()).restaurant_payable) === 75);
+      const rej2 = fakeRes();
+      await orderController.rejectOrder(fakeReq({}, { id: String(o2) }, { id: kA, type: "restaurant" }), rej2);
+      const o2b = await db("orders").where({ id: o2 }).first();
+      check("re-routed to B which has no override: falls back to the dish default 60", o2b.restaurant_id === kB && Number((await db("order_items").where({ order_id: o2 }).first()).vendor_cost) === 60 && Number(o2b.restaurant_payable) === 60);
+
+      // --- nothing leaks to the kitchen's own app
+      const kTok = { token: signToken({ id: kA, type: "restaurant" }) };
+      const own = await call(kTok, "GET", "/restaurants/me/menu");
+      check("the kitchen's own menu (and an admin-only route) never exposes vendor cost", own.status === 200 && !/vendor_cost/.test(own.text) && (await call(kTok, "GET", `/admin/restaurants/${kA}/menu`)).status === 403);
     } finally {
       for (const r of otherRiders) await db("riders").where({ id: r.id }).update({ status: r.status });
       await new Promise((resolve) => server.close(resolve));

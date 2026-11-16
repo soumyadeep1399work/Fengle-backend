@@ -660,9 +660,9 @@ async function rejectOrder(req, res) {
       // A different kitchen now: its alarm clock starts from zero (newOrderForRestaurant stamps kitchen_notified_at below).
       kitchen_notified_at: null, kitchen_acknowledged_at: null, kitchen_acknowledged_by: null, kitchen_reminders_sent: 0, kitchen_last_reminder_at: null,
     });
-    // Another kitchen now: the payable is recomputed for it (matters for any line still on the commission fallback).
-    // The vendor-cost snapshot on the lines stays: today there is one cost per dish for every kitchen.
-    await restaurantPayable.recomputeForOrder(db, id);
+    // Another kitchen now: its own prices apply, so the vendor-cost snapshot on the lines is re-taken from the new kitchen
+    // (its per-kitchen price, else the dish default) and the payable recomputed. Only ever while the order is still 'placed'.
+    await restaurantPayable.repriceForKitchen(db, id, nextCandidate.restaurant.id);
     notifyRestaurantIfVisible(order);
     return res.json({ message: "Order reassigned to next available restaurant", reassigned: true });
   }
