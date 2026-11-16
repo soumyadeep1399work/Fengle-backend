@@ -2,6 +2,7 @@ const path = require("path");
 const db = require("../config/db");
 const storage = require("./storage.service");
 const push = require("./push.service");
+const adminWebPush = require("./adminWebPush.service");
 
 /**
  * Partner support: a ticket with a REPLY THREAD between a partner (kitchen now, rider next) and Fengle, with screenshots.
@@ -150,6 +151,7 @@ async function createTicket(partnerType, partnerId, { category, order_id, messag
     if (stored.length) await trx("partner_support_attachments").insert(stored.map((s) => ({ ...s, message_id: messageId })));
     return id;
   });
+  adminWebPush.notifyNewPartnerTicket({ id: ticketId, reference: referenceFor(ticketId), category: cat, partner_type: partnerType, partner_id: partnerId }, text); // browser push to the admins
   return presentTicket(await ticketsQuery().where("t.id", ticketId).first());
 }
 
@@ -196,6 +198,7 @@ async function addMessage(ticket, { author, adminId = null, body, files, status 
     return id;
   });
   const [message] = (await loadMessages(ticket.id)).filter((m) => m.id === messageId);
+  if (author === "partner") adminWebPush.notifyPartnerReply(ticket, text); // a new PARTNER message only, never an admin's own reply
   return { message, becameResolved };
 }
 

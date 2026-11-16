@@ -17,6 +17,7 @@ const adminFinance = require("../controllers/adminFinance.controller");
 const adminNotifications = require("../controllers/adminNotifications.controller");
 const adminShipping = require("../controllers/adminShipping.controller");
 const adminRestSettlement = require("../controllers/adminRestaurantSettlement.controller");
+const adminPush = require("../controllers/adminPush.controller");
 const partnerDocuments = require("../controllers/partnerDocuments.controller");
 const adminHealth = require("../controllers/adminHealth.controller");
 
@@ -73,6 +74,13 @@ router.get("/support-tickets", everyRole, adminSupport.listTickets);
 router.get("/support-tickets/summary", everyRole, adminSupport.summary); // before /:id
 router.get("/support-tickets/:id", everyRole, adminSupport.getTicket);
 router.patch("/support-tickets/:id", everyRole, adminSupport.updateTicket);
+
+// Browser Web Push for support alerts (service worker): every role manages its OWN browsers' subscriptions.
+router.get("/push/public-key", everyRole, adminPush.getPublicKey);
+router.post("/push/subscriptions", everyRole, adminPush.subscribe);
+router.delete("/push/subscriptions", everyRole, adminPush.unsubscribe);
+router.get("/push/subscriptions/me", everyRole, adminPush.myCount);
+router.post("/push/test", everyRole, adminPush.test);
 
 // Partner (kitchen / rider) support tickets with a reply thread: same rule, every role reads and replies.
 router.get("/partner-support-tickets", everyRole, adminPartnerSupport.listTickets);

@@ -1,0 +1,167 @@
+const db = require("../config/db");
+const push = require("./push.service");
+
+/**
+ * Browser Web Push to Fengle admins (standard Web Push + VAPID, delivered by the admin panel's service worker, so it arrives even when
+ * the panel is closed). Sent on NEW support activity: a customer complaint (FSP-), a partner ticket (FPS-) and a new PARTNER message on an
+ * existing partner ticket. Never on an admin's own reply.
+ *
+ * Everything outbound is fire-and-forget (push.notifyLater): a push failure is logged and never fails or slows the request that caused it.
+ * Config: WEB_PUSH_PUBLIC_KEY, WEB_PUSH_PRIVATE_KEY, WEB_PUSH_SUBJECT ("mailto:..."). Unset = the whole thing is a no-op and the public-key
+ * endpoint answers null. The payload carries only a short preview (title, body <= 80 chars of the message, url, tag), no other personal data.
+ */
+
+const TTL_SECONDS = 24 * 60 * 60;
+const PREVIEW_CHARS = 80;
+const MAX_ENDPOINT = 700;
+
+// Where a push endpoint may point. The server POSTs to the stored endpoint, so an arbitrary URL would let a signed-in admin make the
+// server call any address; only the real browsers' push services are accepted (Chrome/Edge/Opera/Brave, Firefox, Safari, legacy Edge).
+const ENDPOINT_HOST_SUFFIXES = [
+  "fcm.googleapis.com", "android.googleapis.com", "push.services.mozilla.com", "push.apple.com", "notify.windows.com",
+];
+function endpointAllowed(raw) {
+  let u;
+  try { u = new URL(raw); } catch { return false; }
+  if (u.protocol !== "https:" || u.username || u.password || (u.port && u.port !== "443")) return false;
+  const host = u.hostname.toLowerCase();
+  return ENDPOINT_HOST_SUFFIXES.some((s) => host === s || host.endsWith(`.${s}`));
+}
+
+// ---- config -----------------------------------------------------------------
+const publicKey = () => process.env.WEB_PUSH_PUBLIC_KEY || null;
+const configured = () => Boolean(process.env.WEB_PUSH_PUBLIC_KEY && process.env.WEB_PUSH_PRIVATE_KEY);
+
+/** The only place that talks to the web-push library; the tests replace `sender.send`. */
+const sender = {
+  async send(subscription, payload, options) {
+    const webpush = require("web-push");
+    webpush.setVapidDetails(process.env.WEB_PUSH_SUBJECT || "mailto:support@fengle.in", process.env.WEB_PUSH_PUBLIC_KEY, process.env.WEB_PUSH_PRIVATE_KEY);
+    return webpush.sendNotification(subscription, payload, options);
+  },
+};
+
+// ---- subscriptions ----------------------------------------------------------
+/** Validates a subscription body. Returns { error } or { value: { endpoint, p256dh, auth, user_agent } }. */
+function validateSubscription(body) {
+  const b = body || {};
+  const k = b.keys || {};
+  if (typeof b.endpoint !== "string" || !b.endpoint || b.endpoint.length > MAX_ENDPOINT) return { error: "endpoint is required (a push service URL)" };
+  if (!endpointAllowed(b.endpoint)) return { error: "endpoint is not a supported browser push service address" };
+  if (typeof k.p256dh !== "string" || !k.p256dh || k.p256dh.length > 255 || typeof k.auth !== "string" || !k.auth || k.auth.length > 255) {
+    return { error: "keys.p256dh and keys.auth are required" };
+  }
+  const ua = typeof b.user_agent === "string" ? b.user_agent.slice(0, 255) : null;
+  return { value: { endpoint: b.endpoint, p256dh: k.p256dh, auth: k.auth, user_agent: ua } };
+}
+
+/** Upsert by endpoint and bind it to this admin (a browser that signs in as someone else follows them). */
+async function subscribe(adminId, v) {
+  const existing = await db("admin_push_subscriptions").where({ endpoint: v.endpoint }).first("id");
+  if (existing) await db("admin_push_subscriptions").where({ id: existing.id }).update({ admin_id: adminId, p256dh: v.p256dh, auth: v.auth, user_agent: v.user_agent });
+  else await db("admin_push_subscriptions").insert({ admin_id: adminId, ...v });
+}
+
+/** Idempotent. Only this admin's own row is removed (an endpoint is a capability: nobody else can unsubscribe it). */
+async function unsubscribe(adminId, endpoint) {
+  if (typeof endpoint !== "string" || !endpoint) return;
+  await db("admin_push_subscriptions").where({ endpoint, admin_id: adminId }).delete();
+}
+
+async function countFor(adminId) {
+  const { n } = await db("admin_push_subscriptions").where({ admin_id: adminId }).count({ n: "*" }).first();
+  return Number(n);
+}
+
+// ---- sending ----------------------------------------------------------------
+/** Sends one payload to a list of subscription rows. 404 / 410 = the browser is gone: delete the row. Never throws. Returns { sent, failed }. */
+async function deliver(rows, payload) {
+  const body = JSON.stringify(payload);
+  let sent = 0;
+  let failed = 0;
+  await Promise.all(rows.map(async (row) => {
+    try {
+      await sender.send({ endpoint: row.endpoint, keys: { p256dh: row.p256dh, auth: row.auth } }, body, { TTL: TTL_SECONDS, urgency: "high" });
+      sent += 1;
+      await db("admin_push_subscriptions").where({ id: row.id }).update({ last_success_at: new Date() });
+    } catch (err) {
+      failed += 1;
+      if (err && (err.statusCode === 404 || err.statusCode === 410)) await db("admin_push_subscriptions").where({ id: row.id }).delete();
+      else console.error(`[web-push] send failed (${(err && err.statusCode) || "error"}): ${String((err && err.message) || err).slice(0, 160)}`);
+    }
+  }));
+  return { sent, failed };
+}
+
+/** Every subscription of every ACTIVE admin (all roles). */
+async function sendToAllAdmins(payload) {
+  if (!configured()) return { sent: 0, failed: 0 };
+  const rows = await db("admin_push_subscriptions as s").join("admins as a", "a.id", "s.admin_id").where("a.is_active", true).select("s.*");
+  return deliver(rows, payload);
+}
+
+/** The test button: only the CURRENT admin's browsers. */
+async function sendToAdmin(adminId, payload) {
+  if (!configured()) return { sent: 0, failed: 0 };
+  const rows = await db("admin_push_subscriptions").where({ admin_id: adminId });
+  return deliver(rows, payload);
+}
+
+// ---- the events -------------------------------------------------------------
+const CUSTOMER_CATEGORY_LABEL = {
+  order_issue: "Order issue", missing_item: "Missing item", payment_failed: "Payment failed", refund: "Refund", delivery_delay: "Delivery delay", general: "General",
+};
+const PARTNER_CATEGORY_LABEL = {
+  not_receiving_orders: "Not receiving orders", login_problem: "Login problem", payment_settlement: "Payment / settlement", order_cancelled: "Order cancelled",
+  technical: "Technical problem", menu_or_prices: "Menu or prices", documents: "Documents", other: "Other", order_issue: "Order issue", complaint: "Complaint",
+};
+const partnerWord = (type) => (type === "rider" ? "rider" : "kitchen");
+
+/** The first 80 characters of a message on one line, "…" when cut. */
+function preview(text) {
+  const one = String(text || "").replace(/\s+/g, " ").trim();
+  return one.length > PREVIEW_CHARS ? `${one.slice(0, PREVIEW_CHARS).trimEnd()}…` : one;
+}
+
+/** A new customer complaint. `ticket` = the row / presented ticket { id, reference, category, message }. */
+function notifyNewCustomerTicket(ticket) {
+  if (!configured()) return;
+  push.notifyLater(() => sendToAllAdmins({
+    title: `New complaint ${ticket.reference}`,
+    body: `${CUSTOMER_CATEGORY_LABEL[ticket.category] || ticket.category} · ${preview(ticket.message)}`,
+    url: `/support?ticket=${ticket.id}`,
+    tag: ticket.reference,
+  }));
+}
+
+async function partnerName(type, id) {
+  const row = await db(type === "rider" ? "riders" : "restaurants").where({ id }).first("name");
+  return (row && row.name) || (type === "rider" ? "Rider" : "Kitchen");
+}
+
+/** A new partner ticket. `ticket` = { id, reference, category, partner_type, partner_id }, `message` = its first message. */
+function notifyNewPartnerTicket(ticket, message) {
+  if (!configured()) return;
+  push.notifyLater(async () => sendToAllAdmins({
+    title: `New ${partnerWord(ticket.partner_type)} request ${ticket.reference}`,
+    body: `${await partnerName(ticket.partner_type, ticket.partner_id)} · ${PARTNER_CATEGORY_LABEL[ticket.category] || ticket.category} · ${preview(message)}`,
+    url: `/partner-support?ticket=${ticket.id}`,
+    tag: ticket.reference,
+  }));
+}
+
+/** A new PARTNER message on an existing partner ticket (never an admin reply). */
+function notifyPartnerReply(ticket, message) {
+  if (!configured()) return;
+  push.notifyLater(async () => sendToAllAdmins({
+    title: `Reply on ${ticket.reference}`,
+    body: `${await partnerName(ticket.partner_type, ticket.partner_id)}: ${preview(message)}`,
+    url: `/partner-support?ticket=${ticket.id}`,
+    tag: ticket.reference,
+  }));
+}
+
+module.exports = {
+  sender, configured, publicKey, endpointAllowed, validateSubscription, subscribe, unsubscribe, countFor, deliver, sendToAllAdmins, sendToAdmin, preview,
+  notifyNewCustomerTicket, notifyNewPartnerTicket, notifyPartnerReply, TTL_SECONDS, PREVIEW_CHARS,
+};

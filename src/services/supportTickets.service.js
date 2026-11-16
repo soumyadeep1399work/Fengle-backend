@@ -1,4 +1,5 @@
 const db = require("../config/db");
+const adminWebPush = require("./adminWebPush.service");
 
 const CATEGORIES = ["order_issue", "missing_item", "payment_failed", "refund", "delivery_delay", "general"];
 const STATUSES = ["open", "in_progress", "resolved"];
@@ -59,7 +60,9 @@ async function createTicket(customerId, input) {
     await trx("support_tickets").where({ id: newId }).update({ reference: referenceFor(newId) });
     return newId;
   });
-  return { ticket: presentForCustomer(await db("support_tickets").where({ id }).first()) };
+  const ticket = presentForCustomer(await db("support_tickets").where({ id }).first());
+  adminWebPush.notifyNewCustomerTicket(ticket); // browser push to the admins, fire-and-forget
+  return { ticket };
 }
 
 module.exports = { CATEGORIES, STATUSES, NOTE_MAX, MAX_OPEN_TICKETS, MAX_PER_DAY, referenceFor, presentForCustomer, presentForAdmin, validateNew, createTicket };

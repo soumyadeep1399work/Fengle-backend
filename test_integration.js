@@ -1539,6 +1539,8 @@ async function main() {
         ["POST", "/admin/orders/999999/mark-delivered", {}, STAFF],
         ["PATCH", "/admin/restaurants/999999/menu/999999", {}, STAFF],
         ["GET", "/admin/restaurants/999999/menu", null, ALL],
+        ["GET", "/admin/push/public-key", null, ALL],
+        ["GET", "/admin/push/subscriptions/me", null, ALL],
         ["POST", "/admin/restaurants", {}, STAFF],
         ["PATCH", "/admin/restaurants/999999", {}, STAFF],
         ["POST", "/admin/restaurants/999999/categories", {}, STAFF],
@@ -6489,6 +6491,142 @@ async function main() {
       check("the kitchen's own menu (and an admin-only route) never exposes vendor cost", own.status === 200 && !/vendor_cost/.test(own.text) && (await call(kTok, "GET", `/admin/restaurants/${kA}/menu`)).status === 403);
     } finally {
       for (const r of otherRiders) await db("riders").where({ id: r.id }).update({ status: r.status });
+      await new Promise((resolve) => server.close(resolve));
+    }
+  }
+
+  console.log("\n--- Test 76: Admin browser Web Push: VAPID config, subscriptions, test push, alerts for new support activity ---");
+  {
+    const http = require("http");
+    const bcrypt = require("bcrypt");
+    const { signToken } = require("./src/utils/jwt");
+    const app = require("./src/app");
+    const webPush = require("./src/services/adminWebPush.service");
+    const supportTickets = require("./src/services/supportTickets.service");
+    const partnerSupport = require("./src/services/partnerSupport.service");
+    const server = await new Promise((resolve) => { const s = http.createServer(app).listen(0, () => resolve(s)); });
+    const base = `http://127.0.0.1:${server.address().port}/api/v1`;
+    const mkAdmin = async (name, role) => {
+      const [id] = await db("admins").insert({ name, email: `${name.replace(/\s/g, "")}@webpush.test`, password_hash: await bcrypt.hash("a-long-password-1", 4), role });
+      return { id, token: signToken({ id, type: "admin" }) };
+    };
+    const superA = await mkAdmin("Push Super", "super_admin");
+    const opsA = await mkAdmin("Push Ops", "ops");
+    const supA = await mkAdmin("Push Support", "support");
+    const offA = await mkAdmin("Push Disabled", "ops"); // subscribed while active, disabled afterwards (a disabled admin can't call the API)
+    const call = async (who, method, p, body) => {
+      const r = await fetch(base + p, { method, headers: { ...(who ? { Authorization: `Bearer ${who.token}` } : {}), ...(body !== undefined ? { "Content-Type": "application/json" } : {}) }, body: body !== undefined ? JSON.stringify(body) : undefined });
+      const text = await r.text();
+      let json = null; try { json = JSON.parse(text); } catch { /* none */ }
+      return { status: r.status, body: json, text };
+    };
+    const keys = require("web-push").generateVAPIDKeys();
+    const savedEnv = { pub: process.env.WEB_PUSH_PUBLIC_KEY, priv: process.env.WEB_PUSH_PRIVATE_KEY, sub: process.env.WEB_PUSH_SUBJECT };
+    const realSend = webPush.sender.send;
+    const sent = []; // every stubbed push: { endpoint, payload, options }
+    let behaviour = () => {}; // (endpoint) => throw to simulate a push-service failure
+    webPush.sender.send = async (sub, body, options) => { behaviour(sub.endpoint); sent.push({ endpoint: sub.endpoint, payload: JSON.parse(body), options }); return { statusCode: 201 }; };
+    const flush = () => new Promise((resolve) => setTimeout(resolve, 250)); // notifyLater runs after the request
+    const ep = (n) => `https://fcm.googleapis.com/fcm/send/webpush-test-${n}`;
+    const sub = (n, extra = {}) => ({ endpoint: ep(n), keys: { p256dh: `p256dh-${n}`, auth: `auth-${n}` }, ...extra });
+    try {
+      // --- not configured yet
+      delete process.env.WEB_PUSH_PUBLIC_KEY; delete process.env.WEB_PUSH_PRIVATE_KEY;
+      check("no VAPID keys: public-key answers { public_key: null }, the test button is 503 web_push_not_configured", (await call(supA, "GET", "/admin/push/public-key")).body.public_key === null && (await call(supA, "POST", "/admin/push/test")).body.code === "web_push_not_configured");
+      check("not signed in -> 401 on every route", (await call(null, "GET", "/admin/push/public-key")).status === 401 && (await call(null, "POST", "/admin/push/subscriptions", sub(0))).status === 401 && (await call(null, "POST", "/admin/push/test")).status === 401);
+
+      // --- configured
+      process.env.WEB_PUSH_PUBLIC_KEY = keys.publicKey; process.env.WEB_PUSH_PRIVATE_KEY = keys.privateKey; process.env.WEB_PUSH_SUBJECT = "mailto:support.fengle@gmail.com";
+      const pk = await Promise.all([superA, opsA, supA].map((a) => call(a, "GET", "/admin/push/public-key")));
+      check("every role gets the public key; the private key never appears", pk.every((r) => r.status === 200 && r.body.public_key === keys.publicKey && !r.text.includes(keys.privateKey)));
+
+      // --- subscribe / unsubscribe
+      check("validation: no endpoint, http, a made-up host, localhost, missing keys -> 400", (await call(supA, "POST", "/admin/push/subscriptions", { keys: sub(1).keys })).status === 400 && (await call(supA, "POST", "/admin/push/subscriptions", { ...sub(1), endpoint: "http://fcm.googleapis.com/fcm/send/x" })).status === 400 && (await call(supA, "POST", "/admin/push/subscriptions", { ...sub(1), endpoint: "https://evil.example.com/push" })).status === 400 && (await call(supA, "POST", "/admin/push/subscriptions", { ...sub(1), endpoint: "https://127.0.0.1/push" })).status === 400 && (await call(supA, "POST", "/admin/push/subscriptions", { endpoint: ep(1), keys: { p256dh: "x" } })).status === 400);
+      check("lookalike hosts are refused (fcm.googleapis.com.evil.com, notfcm.googleapis.com is a real subdomain-style check)", (await call(supA, "POST", "/admin/push/subscriptions", { ...sub(1), endpoint: "https://fcm.googleapis.com.evil.com/x" })).status === 400 && !webPush.endpointAllowed("https://evilfcm.googleapis.com.attacker.io/x") && webPush.endpointAllowed("https://updates.push.services.mozilla.com/wpush/v2/abc") && webPush.endpointAllowed("https://web.push.apple.com/abc") && webPush.endpointAllowed("https://wns2-pn1p.notify.windows.com/w/?token=1"));
+      const s1 = await call(superA, "POST", "/admin/push/subscriptions", sub(1, { user_agent: "UA-super" }));
+      const s2 = await call(opsA, "POST", "/admin/push/subscriptions", sub(2));
+      const s3 = await call(supA, "POST", "/admin/push/subscriptions", sub(3));
+      const s4 = await call(offA, "POST", "/admin/push/subscriptions", sub(4));
+      check("subscribe -> 201 { ok: true } for every role", [s1, s2, s3, s4].every((r) => r.status === 201 && r.body.ok === true));
+      await db("admins").where({ id: offA.id }).update({ is_active: false }); // disabled from now on: it keeps its subscription row but must never be pushed to
+      check("GET /admin/push/subscriptions/me -> { count } of the caller's browsers", (await call(superA, "GET", "/admin/push/subscriptions/me")).body.count === 1 && (await call(opsA, "GET", "/admin/push/subscriptions/me")).body.count === 1);
+      await call(superA, "POST", "/admin/push/subscriptions", sub(1, { user_agent: "UA-super-2" }));
+      check("same endpoint again = upsert, not a duplicate row", (await db("admin_push_subscriptions").where({ endpoint: ep(1) })).length === 1 && (await db("admin_push_subscriptions").where({ endpoint: ep(1) }).first()).user_agent === "UA-super-2");
+      await call(opsA, "POST", "/admin/push/subscriptions", sub(1));
+      const rebound = await db("admin_push_subscriptions").where({ endpoint: ep(1) });
+      check("a browser that signs in as another admin is re-bound to them (still one row)", rebound.length === 1 && rebound[0].admin_id === opsA.id);
+      await call(superA, "POST", "/admin/push/subscriptions", sub(1)); // back to super for the rest
+      check("DELETE is idempotent and only removes the caller's own subscription", (await call(opsA, "DELETE", "/admin/push/subscriptions", { endpoint: ep(1) })).body.ok === true && (await db("admin_push_subscriptions").where({ endpoint: ep(1) })).length === 1 && (await call(superA, "DELETE", "/admin/push/subscriptions", { endpoint: "https://fcm.googleapis.com/fcm/send/unknown" })).body.ok === true);
+      const extra = await call(superA, "POST", "/admin/push/subscriptions", sub(9));
+      const del = await call(superA, "DELETE", "/admin/push/subscriptions", { endpoint: ep(9) });
+      check("subscribe then unsubscribe removes it", extra.status === 201 && del.body.ok === true && (await db("admin_push_subscriptions").where({ endpoint: ep(9) })).length === 0);
+
+      // --- test push: the caller's browsers only
+      sent.length = 0;
+      const t = await call(supA, "POST", "/admin/push/test");
+      check("POST /admin/push/test sends to the CALLER's browsers only -> { sent: 1, failed: 0 }", t.status === 200 && t.body.sent === 1 && t.body.failed === 0 && sent.length === 1 && sent[0].endpoint === ep(3) && sent[0].payload.tag === "fengle-test");
+      check("push options: TTL about a day, urgency high; payload is { title, body, url, tag } only", sent[0].options.TTL === 86400 && sent[0].options.urgency === "high" && Object.keys(sent[0].payload).sort().join() === "body,tag,title,url");
+      check("last_success_at is stamped on a success", (await db("admin_push_subscriptions").where({ endpoint: ep(3) }).first()).last_success_at !== null);
+
+      // --- failures: 410/404 delete the subscription, anything else keeps it and never throws
+      behaviour = (endpoint) => { if (endpoint === ep(3)) throw Object.assign(new Error("Gone"), { statusCode: 410 }); };
+      const gone = await call(supA, "POST", "/admin/push/test");
+      check("410 from the push service -> { sent 0, failed 1 } and that subscription is deleted", gone.body.sent === 0 && gone.body.failed === 1 && (await db("admin_push_subscriptions").where({ endpoint: ep(3) })).length === 0);
+      await call(supA, "POST", "/admin/push/subscriptions", sub(3));
+      behaviour = (endpoint) => { if (endpoint === ep(3)) throw Object.assign(new Error("push service is down"), { statusCode: 503 }); };
+      const down = await call(supA, "POST", "/admin/push/test");
+      check("a 503 is a failure but the subscription stays", down.body.failed === 1 && (await db("admin_push_subscriptions").where({ endpoint: ep(3) })).length === 1);
+      behaviour = () => {};
+
+      // --- alerts for new support activity: every subscription of every ACTIVE admin
+      const [cust] = await db("users").insert({ name: "Push Customer", phone: "8000076001", wallet_balance: 0 });
+      const [kitchen] = await db("restaurants").insert({ name: "Push Kitchen", phone: "8700076001", address: "Newtown", lat: 22.6, lng: 88.4, radius_km: 5, status: "active" });
+      const [rider] = await db("riders").insert({ name: "Push Rider", phone: "8500076001", status: "active", wallet_balance: 0 });
+      const longMsg = "The biryani arrived cold and the raita was missing from the bag, please call me back about this as soon as you can";
+      sent.length = 0;
+      const cres = await supportTickets.createTicket(cust, { category: "missing_item", order_id: null, message: longMsg });
+      await flush();
+      const urls = sent.map((s) => s.endpoint).sort().join();
+      check("a new customer complaint: pushed to every subscription of the active admins (super, ops, support), NOT the disabled admin's", sent.length === 3 && urls === [ep(1), ep(2), ep(3)].sort().join());
+      const p0 = sent[0].payload;
+      check("title 'New complaint FSP-...', body '<label> · <first 80 chars>…', url /support?ticket=<id>, tag = the reference", p0.title === `New complaint ${cres.ticket.reference}` && p0.body === `Missing item · ${longMsg.replace(/\s+/g, " ").slice(0, 80).trimEnd()}…` && p0.url === `/support?ticket=${cres.ticket.id}` && p0.tag === cres.ticket.reference && /^FSP-\d{6}$/.test(p0.tag));
+      check("the payload carries no phone, name or order data", !/8000076001|Push Customer/.test(JSON.stringify(p0)));
+
+      sent.length = 0;
+      const kt = await partnerSupport.createTicket("restaurant", kitchen, { category: "payment_settlement", message: "Our last payout has not arrived yet." });
+      await flush();
+      check("a new kitchen ticket: 'New kitchen request FPS-...', body '<partner> · <label> · <preview>', url /partner-support?ticket=<id>, tag = reference", sent.length === 3 && sent[0].payload.title === `New kitchen request ${kt.reference}` && sent[0].payload.body === "Push Kitchen · Payment / settlement · Our last payout has not arrived yet." && sent[0].payload.url === `/partner-support?ticket=${kt.id}` && sent[0].payload.tag === kt.reference && /^FPS-\d{6}$/.test(kt.reference));
+      sent.length = 0;
+      const rt = await partnerSupport.createTicket("rider", rider, { category: "technical", message: "The app keeps closing when I open the map." });
+      await flush();
+      check("a new rider ticket says 'rider'", sent.length === 3 && sent[0].payload.title === `New rider request ${rt.reference}` && sent[0].payload.body.startsWith("Push Rider · Technical problem · "));
+
+      sent.length = 0;
+      const row = await partnerSupport.findOwn("restaurant", kitchen, kt.id);
+      await partnerSupport.addMessage(row, { author: "partner", body: "Any update on this? We need the money today." });
+      await flush();
+      check("a new PARTNER message on an existing ticket: 'Reply on FPS-...', body '<partner>: <preview>', same url and tag", sent.length === 3 && sent[0].payload.title === `Reply on ${kt.reference}` && sent[0].payload.body === "Push Kitchen: Any update on this? We need the money today." && sent[0].payload.url === `/partner-support?ticket=${kt.id}` && sent[0].payload.tag === kt.reference);
+      sent.length = 0;
+      await partnerSupport.addMessage(row, { author: "admin", adminId: superA.id, body: "We are looking into it now." });
+      await flush();
+      check("an admin's own reply sends nothing", sent.length === 0);
+
+      // --- a push failure never reaches the request
+      behaviour = () => { throw new Error("push service exploded"); };
+      const noThrow = await supportTickets.createTicket(cust, { category: "general", order_id: null, message: "Another problem to report here today." });
+      await flush();
+      check("a push-service failure never fails the ticket creation", noThrow.ticket && noThrow.ticket.reference);
+      behaviour = () => {};
+
+      // --- unconfigured server: events are silent no-ops
+      delete process.env.WEB_PUSH_PUBLIC_KEY; delete process.env.WEB_PUSH_PRIVATE_KEY;
+      sent.length = 0;
+      await supportTickets.createTicket(cust, { category: "general", order_id: null, message: "A complaint with web push switched off." });
+      await flush();
+      check("with no VAPID keys nothing is sent and nothing breaks", sent.length === 0);
+    } finally {
+      webPush.sender.send = realSend;
+      for (const [k, v] of [["WEB_PUSH_PUBLIC_KEY", savedEnv.pub], ["WEB_PUSH_PRIVATE_KEY", savedEnv.priv], ["WEB_PUSH_SUBJECT", savedEnv.sub]]) { if (v === undefined) delete process.env[k]; else process.env[k] = v; }
       await new Promise((resolve) => server.close(resolve));
     }
   }

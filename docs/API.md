@@ -815,3 +815,17 @@ If it is still denied after that, the AWS root user must switch on "IAM user and
 ## Per-kitchen vendor cost (admin kitchen menu)
 
 - **Per-kitchen vendor cost (added 2026-11-16, client request)**:`restaurant_items.vendor_cost` (nullable) is a kitchen's own price for a dish; null = `items.vendor_cost`. The `order_items.vendor_cost` snapshot at placement is `COALESCE(restaurant_items.vendor_cost, items.vendor_cost)` for the kitchen the order is routed to (`restaurantPayable.getVendorCosts`). When a kitchen rejects and the order cascades to another kitchen (`rejectOrder`), the snapshot is re-taken from the NEW kitchen's prices and `restaurant_payable` recomputed (`repriceForKitchen`). Placed orders never change when a price is edited later. Kitchen settlement, P&L and profit-per-dish read the stored snapshots (`order_items.vendor_cost`, `orders.restaurant_payable`), so they follow automatically; the Profit-per-dish `current_vendor_cost` column still shows the dish default. A kitchen never sees any vendor cost (`GET /restaurants/me/menu` is unchanged). `GET /admin/restaurants` rows gain `menu_off_count` (live dishes of the kitchen's categories that are switched off or have no row).
+
+## Admin browser Web Push (support alerts)
+
+Standard Web Push (VAPID) for the admin panel's service worker, so an alert arrives even when the panel is closed. Needs `WEB_PUSH_PUBLIC_KEY`, `WEB_PUSH_PRIVATE_KEY`, `WEB_PUSH_SUBJECT` (`mailto:...`) in the server `.env`; without them everything below is a silent no-op and `public-key` answers `null`. Every admin role manages its OWN browsers' subscriptions; all routes need an admin token.
+
+| Method | Path | Notes |
+|---|---|---|
+| GET | `/admin/push/public-key` | `{ public_key }` (null when not configured). |
+| POST | `/admin/push/subscriptions` | `{ endpoint, keys: { p256dh, auth }, user_agent? }` -> `201 { ok: true }`. Upsert by `endpoint` and re-bound to the caller. 400 for a missing field or an endpoint that is not https on a real browser push service (Chrome/Edge/Brave: `fcm.googleapis.com`, Firefox: `*.push.services.mozilla.com`, Safari: `*.push.apple.com`, legacy Edge: `*.notify.windows.com`); the server POSTs to this URL, so arbitrary hosts are refused. |
+| DELETE | `/admin/push/subscriptions` | `{ endpoint }` -> `{ ok: true }`. Idempotent; only removes the caller's own row. |
+| GET | `/admin/push/subscriptions/me` | `{ count }` = the caller's subscribed browsers. |
+| POST | `/admin/push/test` | Sends a test notification to the CALLER's browsers only -> `{ sent, failed }`. 503 `web_push_not_configured` when the keys are not set. |
+
+**When it is sent** (to every subscription of every ACTIVE admin, all roles; fire-and-forget after the request, TTL 24 h, urgency high): a new customer complaint (`FSP-`: title `New complaint FSP-000123`, body `<category label> · <first 80 chars>`, url `/support?ticket=<id>`), a new partner ticket (`FPS-`: title `New kitchen request FPS-000045` / `New rider request ...`, body `<partner name> · <category label> · <first 80 chars>`, url `/partner-support?ticket=<id>`) and a new PARTNER message on an existing partner ticket (title `Reply on FPS-000045`, body `<partner name>: <first 80 chars>`, same url); never on an admin's own reply. Payload JSON `{ title, body, url, tag }`, `tag` = the ticket reference so repeat alerts for one ticket replace each other. A 404 / 410 from the push service deletes that subscription; other failures are logged and never reach the request. No other customer, kitchen or rider data is in the payload.
