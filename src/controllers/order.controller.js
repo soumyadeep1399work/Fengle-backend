@@ -5,6 +5,7 @@ const riderPay = require("../services/riderPay.service");
 const shipping = require("../services/shippingRules.service");
 const restaurantPayable = require("../services/restaurantPayable.service");
 const adminWebPush = require("../services/adminWebPush.service");
+const liveTracking = require("../services/liveTracking.service");
 const { stripInternalOrderFields, stripInternalLineFields } = require("../utils/orderPrivacy");
 const db = require("../config/db");
 const routing = require("../services/routing.service");
@@ -552,10 +553,11 @@ async function acceptOrder(req, res) {
         sgst_amount: sgstAmount,
         grand_total: newGrandTotal,
         status: "accepted",
+        accepted_at: new Date(),
       });
       await restaurantPayable.recomputeForOrder(trx, id); // dropped lines no longer count toward what the kitchen is owed
     } else {
-      await trx("orders").where({ id }).update({ status: "accepted" });
+      await trx("orders").where({ id }).update({ status: "accepted", accepted_at: new Date() });
     }
 
     if (refundAmount > 0 && order.payment_status === "paid") {
@@ -1020,6 +1022,19 @@ async function getOrderStatus(req, res) {
 }
 
 /**
+ * GET /orders/:id/tracking (customer, own order): the live map. See liveTracking.service.js: the rider's exact position from acceptance to
+ * delivery, never the kitchen's name or coordinates, no route or distance to the kitchen. Polled every few seconds (poll_after_ms).
+ */
+async function getOrderTracking(req, res) {
+  const id = Number(req.params.id);
+  const order = Number.isInteger(id) ? await db("orders").where({ id }).first() : null;
+  if (!order) return res.status(404).json({ error: "Order not found" });
+  if (Number(order.customer_id) !== Number(req.auth.id)) return res.status(403).json({ error: "Not your order" });
+  res.set("Cache-Control", "no-store");
+  res.json(await liveTracking.snapshot(order));
+}
+
+/**
  * GET /orders/:id/rider
  * No telephony-masking vendor (Exotel/Knowlarity etc.) is integrated yet —
  * this returns the rider's real phone number for now. Flagged gap: swap
@@ -1306,6 +1321,7 @@ module.exports = {
   getOrder,
   getOrderStatus,
   getOrderRider,
+  getOrderTracking,
   rateRider,
   rateRestaurant,
   skipRestaurantRating,

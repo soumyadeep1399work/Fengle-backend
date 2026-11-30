@@ -26,12 +26,27 @@ function limiter({ windowMs = WINDOW, limit, message, skip }) {
   });
 }
 
+/** GET /orders/:id/tracking and PATCH /riders/me/location. */
+function isLiveRequest(req) {
+  const path = req.originalUrl.split("?")[0];
+  return (req.method === "GET" && /^\/api\/v1\/orders\/\d+\/tracking\/?$/.test(path)) || (req.method === "PATCH" && /^\/api\/v1\/riders\/me\/location\/?$/.test(path));
+}
+
 // Everything: 1200 requests/min/IP. High on purpose: mobile carriers (Jio/Airtel CGNAT) put hundreds of phones behind one IP and the apps poll every few seconds. This only stops a flood.
 // The Razorpay webhook is exempt: it comes from Razorpay's servers, must never be refused, and is signature-checked anyway.
 const general = limiter({
   limit: () => num("RATE_LIMIT_GENERAL_PER_MIN", 1200),
   message: "Too many requests. Please slow down and try again in a minute.",
-  skip: (req) => req.originalUrl.startsWith("/api/v1/payments/razorpay/webhook") || req.originalUrl === "/health",
+  skip: (req) => req.originalUrl.startsWith("/api/v1/payments/razorpay/webhook") || req.originalUrl === "/health" || isLiveRequest(req),
+});
+
+// The live-delivery traffic is steady and frequent (a customer's map polls every 3 s, a delivering rider pings every 3-5 s: about 20 a minute
+// each), and carrier NAT puts many of those phones behind one IP. It has its own, larger per-IP bucket so it can neither starve the general
+// one nor be starved by it: 6000 a minute is about 300 live phones behind one address.
+const live = limiter({
+  limit: () => num("RATE_LIMIT_LIVE_PER_MIN", 6000),
+  message: "Too many requests. Please slow down and try again in a minute.",
+  skip: (req) => !isLiveRequest(req),
 });
 
 // Asking for an OTP costs real SMS money, but the strict cap is per PHONE (auth.controller.js); this per-IP one only stops one address spraying many numbers: 60 per 10 minutes.
@@ -55,4 +70,4 @@ const adminLogin = limiter({
   message: "Too many sign-in attempts. Please wait 15 minutes and try again.",
 });
 
-module.exports = { general, otpRequest, otpVerify, adminLogin };
+module.exports = { general, live, isLiveRequest, otpRequest, otpVerify, adminLogin };

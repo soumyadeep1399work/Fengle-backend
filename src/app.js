@@ -20,7 +20,9 @@ app.set("trust proxy", 1);
 app.use(helmet());
 app.use(cors());
 app.use(rateLimitMiddleware.general);
-app.use(morgan(process.env.NODE_ENV === "production" ? "combined" : "dev"));
+app.use(rateLimitMiddleware.live);
+// Successful live-map polls and rider pings are not logged: thousands an hour would only fill the disk. Their failures still are.
+app.use(morgan(process.env.NODE_ENV === "production" ? "combined" : "dev", { skip: (req, res) => res.statusCode < 400 && rateLimitMiddleware.isLiveRequest(req) }));
 app.use(
   express.json({
     // The Razorpay webhook signature is computed over the exact bytes sent, so

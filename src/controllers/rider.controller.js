@@ -171,22 +171,62 @@ async function setAvailability(req, res) {
   res.json({ message: `Rider marked ${status}` });
 }
 
+// A ping may trigger the waiting-order dispatch at most this often per rider (the 30 s dispatch tick and the delivery events cover the rest).
+const PING_DISPATCH_GAP_MS = 15 * 1000;
+const lastPingDispatch = new Map(); // rider id -> ms
+// An older device timestamp is ignored only while the newer one is recent, so a phone whose clock jumped back is not stuck forever.
+const OUT_OF_ORDER_WINDOW_MS = 2 * 60 * 1000;
+
+/** The optional ping fields. Anything unusable (Android reports heading -1 when unknown) becomes null; it never fails the ping. */
+function parsePingExtras(body, now) {
+  const heading = Number(body.heading);
+  const rawTime = body.recorded_at;
+  let recordedAt = null;
+  if (rawTime !== undefined && rawTime !== null && rawTime !== "") {
+    const t = new Date(typeof rawTime === "number" || /^\d+$/.test(String(rawTime)) ? Number(rawTime) : rawTime).getTime();
+    if (Number.isFinite(t)) recordedAt = new Date(Math.min(t, now + 60 * 1000)); // a fast phone clock can't run ahead by more than a minute
+  }
+  return { heading: body.heading !== null && body.heading !== undefined && body.heading !== "" && Number.isFinite(heading) && heading >= 0 && heading <= 360 ? heading : null, recordedAt };
+}
+
 /**
  * PATCH /riders/me/location
- * body: { lat, lng }
- * Foreground-only location ping (see CLAUDE.md — no continuous background
- * GPS tracking in Phase 1). Called while the rider has an active delivery
- * open, purely to keep last_known_lat/lng fresh for the next auto-assignment.
+ * body: { lat, lng, heading?, speed?, accuracy?, recorded_at? }   (older apps send only lat/lng)
+ * The rider app pings while it has a delivery (every few seconds for the customer's live map) and when it is open. Stores the position, when
+ * the server received it (its age on the map), the device time (a ping that arrives out of order is ignored) and the heading. speed and
+ * accuracy are accepted and not stored.
  */
 async function updateLocation(req, res) {
-  const { lat, lng } = req.body;
-  if (lat == null || lng == null) {
+  const body = req.body || {};
+  if (body.lat == null || body.lng == null) {
     return res.status(400).json({ error: "lat and lng are required" });
   }
-  const rider = await db("riders").where({ id: req.auth.id }).select("status").first();
-  await db("riders").where({ id: req.auth.id }).update({ last_known_lat: lat, last_known_lng: lng });
+  const lat = Number(body.lat), lng = Number(body.lng);
+  if (!Number.isFinite(lat) || !Number.isFinite(lng) || lat < -90 || lat > 90 || lng < -180 || lng > 180) {
+    return res.status(400).json({ error: "lat and lng must be real coordinates" });
+  }
+  const now = Date.now();
+  const { heading, recordedAt } = parsePingExtras(body, now);
+  const rider = await db("riders").where({ id: req.auth.id }).first("status", "last_known_lat", "last_location_at", "last_location_recorded_at");
+  if (recordedAt && rider && rider.last_location_recorded_at && recordedAt < new Date(rider.last_location_recorded_at)
+    && rider.last_location_at && now - new Date(rider.last_location_at).getTime() < OUT_OF_ORDER_WINDOW_MS) {
+    return res.json({ message: "Location updated", ignored: true }); // a newer position is already stored
+  }
+  await db("riders").where({ id: req.auth.id }).update({
+    last_known_lat: lat, last_known_lng: lng, last_location_at: new Date(now), last_location_recorded_at: recordedAt || new Date(now), last_location_heading: heading,
+  });
   // A rider who was online without a known position only becomes assignable now; and a waiting order may be nearer to this ping.
-  if (rider && rider.status === "active") await riderDispatch.assignWaitingOrdersSafe();
+  // Not on every ping: a rider with a delivery cannot be given another, and a free one at most once per PING_DISPATCH_GAP_MS.
+  if (rider && rider.status === "active") {
+    const firstFix = rider.last_known_lat == null;
+    if (firstFix || now - (lastPingDispatch.get(req.auth.id) || 0) >= PING_DISPATCH_GAP_MS) {
+      const busy = await db("orders").where({ rider_id: req.auth.id }).whereIn("status", riderDispatch.BUSY_STATUSES).first("id");
+      if (!busy) {
+        lastPingDispatch.set(req.auth.id, now);
+        await riderDispatch.assignWaitingOrdersSafe();
+      }
+    }
+  }
   res.json({ message: "Location updated" });
 }
 

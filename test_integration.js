@@ -6887,6 +6887,222 @@ async function main() {
     }
   }
 
+  console.log("\n--- Test 79: Live delivery tracking: GET /orders/:id/tracking, richer rider pings, route cost limits, privacy ---");
+  {
+    const http = require("http");
+    const bcrypt = require("bcrypt");
+    const { signToken } = require("./src/utils/jwt");
+    const app = require("./src/app");
+    const routeDistance = require("./src/services/routeDistance.service");
+    const tracking = require("./src/services/liveTracking.service");
+    const polyline = require("./src/utils/polyline");
+    const { isLiveRequest } = require("./src/middleware/rateLimit.middleware");
+    const server = await new Promise((resolve) => { const s = http.createServer(app).listen(0, () => resolve(s)); });
+    const base = `http://127.0.0.1:${server.address().port}/api/v1`;
+    const call = async (who, method, p, body) => {
+      const r = await fetch(base + p, { method, headers: { ...(who ? { Authorization: `Bearer ${who.token}` } : {}), ...(body !== undefined ? { "Content-Type": "application/json" } : {}) }, body: body !== undefined ? JSON.stringify(body) : undefined });
+      const text = await r.text();
+      let json = null; try { json = JSON.parse(text); } catch { /* none */ }
+      return { status: r.status, body: json, text, headers: r.headers };
+    };
+    const encode = (points) => { // Google encoded polyline, precision 5
+      let last = [0, 0], out = "";
+      for (const p of points) {
+        const cur = [Math.round(p.lat * 1e5), Math.round(p.lng * 1e5)];
+        for (let i = 0; i < 2; i++) {
+          let v = cur[i] - last[i]; v = v < 0 ? ~(v << 1) : v << 1;
+          while (v >= 0x20) { out += String.fromCharCode((0x20 | (v & 0x1f)) + 63); v >>= 5; }
+          out += String.fromCharCode(v + 63);
+        }
+        last = cur;
+      }
+      return out;
+    };
+    const realFetchPath = routeDistance.fetchPath, realHasKey = routeDistance.hasKey;
+    const calls = []; let pathAnswer = null; let keyOn = true;
+    routeDistance.hasKey = () => keyOn;
+    routeDistance.fetchPath = async (from, to) => { calls.push({ from, to }); return pathAnswer; };
+    const otherRiders = await db("riders").select("id", "status");
+    try {
+      const LAT = 24.05, LNG = 89.95; // the customer's address
+      const KLAT = LAT + 0.01; // the kitchen, ~1.1 km north
+      await db("riders").update({ status: "inactive" });
+      const [cat] = await db("categories").insert({ name: "Track Cat", prep_time_min_minutes: 20, prep_time_max_minutes: 30 });
+      const [dish] = await db("items").insert({ category_id: cat, name: "Track Dish", price: 100, vendor_cost: 60, created_by_type: "admin" });
+      const [K] = await db("restaurants").insert({ name: "Secret Track Kitchen", phone: "8700079001", address: "99 Hidden Kitchen Road", lat: KLAT, lng: LNG, radius_km: 5, status: "active" });
+      await db("restaurant_categories").insert({ restaurant_id: K, category_id: cat });
+      await db("restaurant_items").insert({ restaurant_id: K, item_id: dish, is_listed: true, is_available: true });
+      const [gate] = await db("riders").insert({ name: "Gate Rider", phone: "8500000790", status: "active", last_known_lat: LAT, last_known_lng: LNG, wallet_balance: 0 });
+      const [R] = await db("riders").insert({ name: "Track Rider", phone: "8500000791", status: "inactive", wallet_balance: 0 });
+      const mkCust = async (phone) => { const [id] = await db("users").insert({ name: "Track Customer", phone, wallet_balance: 0 }); return { id, token: signToken({ id, type: "customer" }) }; };
+      const C = await mkCust("8000079001"), C2 = await mkCust("8000079002");
+      const kTok = { token: signToken({ id: K, type: "restaurant" }) };
+      const rTok = { token: signToken({ id: R, type: "rider" }) };
+      const place = async (cust) => {
+        const r = fakeRes();
+        await orderController.placeOrder(fakeReq({ items: [{ item_id: dish, quantity: 1 }], delivery_lat: LAT, delivery_lng: LNG, delivery_address: "Track Address", payment_method: "cod" }, {}, { id: cust.id, type: "customer" }), r);
+        return r.body.order.id;
+      };
+      const o1 = await place(C), o2 = await place(C2), o3 = await place(C);
+      await db("riders").where({ id: gate }).update({ status: "inactive" });
+      const get = (id, who = C) => call(who, "GET", `/orders/${id}/tracking`);
+      const row = (id) => db("orders").where({ id }).first();
+      const travel = (km) => routeDistance.minutesFor(km * routeDistance.fallbackFactor());
+      const dropMin = travel(routeDistance.straightKm({ lat: KLAT, lng: LNG }, { lat: LAT, lng: LNG }));
+      const near = (a, b) => Math.abs(Number(a) - Number(b)) < 1e-6; // DECIMAL(10,7) round trip vs floating-point sums
+      const secretFree = (text) => !/Secret Track Kitchen|Hidden Kitchen/.test(text) && !text.includes(String(KLAT.toFixed(4)));
+
+      // --- access
+      check("tracking: 401 without a token, 403 for another customer / a rider / a kitchen, 404 for an unknown order", (await call(null, "GET", `/orders/${o1}/tracking`)).status === 401 && (await get(o1, C2)).status === 403 && (await get(o1, rTok)).status === 403 && (await get(o1, kTok)).status === 403 && (await get(999999)).status === 404);
+
+      // --- placed
+      let t = await get(o1);
+      check("placed: phase placed, no rider / route / distance, an ETA (prep midpoint 25 + the kitchen->drop minutes), not delayed, poll_after_ms 3000, no-store", t.status === 200 && t.body.status === "placed" && t.body.phase === "placed" && t.body.rider === null && t.body.route === null && t.body.distance_km === null && t.body.eta_minutes === 25 + dropMin && t.body.delayed === false && t.body.poll_after_ms === 3000 && t.headers.get("cache-control") === "no-store");
+      check("exactly the contract's keys; destination numbers; no kitchen name, address or coordinates", Object.keys(t.body).sort().join() === "delayed,destination,distance_km,eta_minutes,phase,poll_after_ms,rider,route,status" && t.body.destination.lat === LAT && t.body.destination.lng === LNG && secretFree(t.text));
+      check("a placed order sets no 'first estimate' yet", ((await db("order_tracking").where({ order_id: o1 }).first()) || {}).first_arrival_at == null);
+
+      // --- accepted
+      await call(kTok, "POST", `/orders/${o1}/accept`, {});
+      check("accepting stamps orders.accepted_at", (await row(o1)).accepted_at !== null && (await row(o1)).status === "accepted");
+      t = await get(o1);
+      check("accepted with no rider: finding_rider, rider null, ETA = remaining prep + drop", t.body.phase === "finding_rider" && t.body.rider === null && t.body.eta_minutes === 25 + dropMin);
+      await db("orders").where({ id: o1 }).update({ rider_id: R });
+      t = await get(o1);
+      check("rider assigned but never pinged: to_pickup, rider { name, phone, location: null }, distance null", t.body.phase === "to_pickup" && t.body.rider.name === "Track Rider" && t.body.rider.phone === "8500000791" && t.body.rider.location === null && t.body.distance_km === null);
+
+      // --- pings
+      const ping = (body) => call(rTok, "PATCH", "/riders/me/location", body);
+      const FAR = { lat: LAT + 0.03, lng: LNG };
+      const p1 = await ping({ ...FAR, heading: 90.5, speed: 4.2, accuracy: 12, recorded_at: new Date().toISOString() });
+      t = await get(o1);
+      const loc = t.body.rider.location;
+      check("a ping with heading/speed/accuracy/recorded_at: location { lat, lng, heading, age_seconds } as numbers", p1.status === 200 && near(loc.lat, FAR.lat) && near(loc.lng, FAR.lng) && loc.heading === 90.5 && Number.isInteger(loc.age_seconds) && loc.age_seconds >= 0 && loc.age_seconds < 5);
+      const straightToDest = routeDistance.straightKm(FAR, { lat: LAT, lng: LNG });
+      check("before pickup distance_km is the straight line rider -> the CUSTOMER (not the kitchen), route null, no Google call", t.body.distance_km === Number(straightToDest.toFixed(2)) && t.body.route === null && calls.length === 0 && secretFree(t.text));
+      check("before pickup ETA = max(prep left, rider->kitchen) + kitchen->drop", t.body.eta_minutes >= Math.max(24, travel(routeDistance.straightKm(FAR, { lat: KLAT, lng: LNG }))) + dropMin && t.body.eta_minutes <= 25 + dropMin + 1);
+      const older = await ping({ lat: LAT + 0.2, lng: LNG, recorded_at: new Date(Date.now() - 60000).toISOString() });
+      check("a ping recorded BEFORE the stored one is ignored (position unchanged)", older.status === 200 && older.body.ignored === true && near((await get(o1)).body.rider.location.lat, FAR.lat));
+      await ping({ ...FAR, heading: -1 });
+      check("old apps (lat/lng only) keep working; heading -1 / missing reads as null", (await get(o1)).body.rider.location.heading === null);
+      check("bad coordinates -> 400, missing -> 400", (await ping({ lat: 999, lng: LNG })).status === 400 && (await ping({ lat: "abc", lng: LNG })).status === 400 && (await ping({ lat: LAT })).status === 400);
+      await ping({ ...FAR, recorded_at: Date.now() + 86400000 });
+      check("a recorded_at far in the future is clamped to about now", new Date((await db("riders").where({ id: R }).first()).last_location_recorded_at).getTime() < Date.now() + 70000);
+      await db("riders").where({ id: R }).update({ last_location_at: new Date(Date.now() - 45000) });
+      check("age_seconds counts from when the server received it", Math.abs((await get(o1)).body.rider.location.age_seconds - 45) <= 2);
+      await db("riders").where({ id: R }).update({ last_location_at: new Date(Date.now() - 11 * 60000) });
+      t = await get(o1);
+      check("a position older than 10 minutes is not shown (location and distance null)", t.body.rider.location === null && t.body.distance_km === null);
+
+      // --- at the kitchen
+      await ping({ lat: KLAT + 0.0005, lng: LNG }); // ~55 m
+      check("within ~100 m of the kitchen -> at_pickup", (await get(o1)).body.phase === "at_pickup");
+      await ping(FAR);
+      check("away again -> to_pickup", (await get(o1)).body.phase === "to_pickup");
+      await db("orders").where({ id: o1 }).update({ reached_restaurant_at: new Date() });
+      check("'reached restaurant' pressed -> at_pickup even if the GPS is elsewhere", (await get(o1)).body.phase === "at_pickup");
+      await db("orders").where({ id: o1 }).update({ ready_at: new Date() });
+      check("food marked ready -> no prep left: ETA = rider at kitchen (0) + drop", (await get(o1)).body.eta_minutes === Math.max(1, dropMin));
+
+      // --- picked up: the road route
+      const NOW_AT = { lat: LAT + 0.008, lng: LNG };
+      pathAnswer = { polyline: encode([NOW_AT, { lat: LAT + 0.004, lng: LNG }, { lat: LAT, lng: LNG }]), distance_m: 1000, duration_s: 600 };
+      await ping(NOW_AT);
+      const picked = await call(rTok, "POST", `/orders/${o1}/picked-up`, {});
+      t = await get(o1);
+      check("picked up: to_customer, the road polyline from the rider's position to the customer, ONE Google call", picked.status === 200 && t.body.phase === "to_customer" && t.body.route.polyline === pathAnswer.polyline && calls.length === 1 && near(calls[0].from.lat, NOW_AT.lat) && near(calls[0].to.lat, LAT));
+      check("distance_km = remaining road distance along the route; ETA = remaining share of the route duration", Math.abs(t.body.distance_km - routeDistance.straightKm(NOW_AT, { lat: LAT, lng: LNG })) < 0.02 && t.body.eta_minutes === 10);
+      await ping({ lat: LAT + 0.004, lng: LNG });
+      t = await get(o1);
+      check("half way: distance and ETA about halve, still the same cached route (no second call)", t.body.eta_minutes === 5 && Math.abs(t.body.distance_km - 0.45) < 0.03 && calls.length === 1);
+      for (let i = 0; i < 5; i++) await get(o1);
+      check("polling again and again never calls Google again", calls.length === 1);
+      await ping({ lat: LAT + 0.004, lng: LNG + 0.003 }); // ~300 m off the road
+      await get(o1);
+      check("off the route but within 30 s of the last call: still no call", calls.length === 1);
+      await db("order_tracking").where({ order_id: o1 }).update({ route_attempted_at: new Date(Date.now() - 31000) });
+      await get(o1);
+      check("off the route (>100 m) and 30 s passed: refetched from where the rider is now", calls.length === 2 && near(calls[1].from.lng, LNG + 0.003));
+      await ping(NOW_AT);
+      await db("order_tracking").where({ order_id: o1 }).update({ route_attempted_at: new Date(Date.now() - 60000) });
+      await get(o1);
+      check("on the route and the route is fresh: no refetch", calls.length === 2);
+      await db("order_tracking").where({ order_id: o1 }).update({ route_fetched_at: new Date(Date.now() - 181000), route_attempted_at: new Date(Date.now() - 60000) });
+      await get(o1);
+      check("a route older than 3 minutes is refetched", calls.length === 3);
+      await db("order_tracking").where({ order_id: o1 }).update({ route_attempts: tracking.ROUTE_MAX_FETCHES, route_fetched_at: new Date(Date.now() - 600000), route_attempted_at: new Date(Date.now() - 600000) });
+      t = await get(o1);
+      check("after the per-order cap nothing more is fetched; the last route is still served", calls.length === 3 && t.body.route !== null);
+      await db("order_tracking").where({ order_id: o1 }).update({ route_attempts: 3, route_fetched_at: new Date(Date.now() - 181000), route_attempted_at: new Date(Date.now() - 60000) });
+      pathAnswer = null;
+      t = await get(o1);
+      check("a failing Routes call keeps the old route and never fails the poll", t.status === 200 && t.body.route !== null && calls.length === 4);
+
+      // --- arrived / delayed
+      check("not delayed while on the first estimate", t.body.delayed === false);
+      await db("order_tracking").where({ order_id: o1 }).update({ first_arrival_at: new Date(Date.now() - 20 * 60000) });
+      check("predicted arrival more than 5 min after the first estimate -> delayed true", (await get(o1)).body.delayed === true);
+      await db("orders").where({ id: o1 }).update({ reached_customer_at: new Date() });
+      t = await get(o1);
+      check("'reached customer' -> arrived, ETA 1, not flagged delayed", t.body.phase === "arrived" && t.body.eta_minutes === 1 && t.body.delayed === false);
+      const status = await call(C, "GET", `/orders/${o1}/status`);
+      check("GET /orders/:id/status is unchanged (no new fields) and keeps the one-time eta_minutes", Object.keys(status.body).sort().join() === "cancellable_until,cancelled,cancelled_at,delivered_at,eta_minutes,picked_up_at,rider_assigned,status" && status.body.eta_minutes === picked.body.eta_minutes);
+
+      // --- one rider, two orders (admin reassign allows it)
+      const [adminId] = await db("admins").insert({ name: "Track Ops", email: "ops@tracking.test", password_hash: await bcrypt.hash("a-long-password-1", 4), role: "ops" });
+      const ops = { token: signToken({ id: adminId, type: "admin" }) };
+      await call(kTok, "POST", `/orders/${o2}/accept`, {});
+      await db("riders").where({ id: R }).update({ status: "active" });
+      const re = await call(ops, "POST", `/admin/orders/${o2}/reassign-rider`, { rider_id: R });
+      check("(finding) admin reassign does give a rider who is delivering a second active order", re.status === 200 && (await row(o2)).rider_id === R);
+      await ping(NOW_AT);
+      const second = await get(o2, C2), first = await get(o1);
+      check("the order NOT yet picked up shows the rider's name and phone but NO position or distance while they deliver the other", second.body.rider && second.body.rider.name === "Track Rider" && second.body.rider.location === null && second.body.distance_km === null && second.body.route === null && second.body.phase === "to_pickup");
+      check("the order being delivered still shows the position", first.body.rider.location && near(first.body.rider.location.lat, NOW_AT.lat));
+      await db("orders").where({ id: o2 }).update({ reached_restaurant_at: null });
+      await ping({ lat: KLAT, lng: LNG });
+      check("a hidden position does not leak through the phase either (rider at the kitchen still reads to_pickup)", (await get(o2, C2)).body.phase === "to_pickup");
+      await call(rTok, "POST", `/orders/${o2}/picked-up`, {});
+      await db("orders").where({ id: o1 }).update({ picked_up_at: new Date(Date.now() - 600000) });
+      check("both carried: only the one picked up first shows the position", (await get(o1)).body.rider.location !== null && (await get(o2, C2)).body.rider.location === null);
+
+      // --- no key
+      await db("orders").where({ id: o1 }).update({ status: "delivered", delivered_at: new Date() });
+      t = await get(o1);
+      check("delivered -> ended: rider, route, distance and ETA null", t.body.phase === "ended" && t.body.rider === null && t.body.route === null && t.body.distance_km === null && t.body.eta_minutes === null && t.body.delayed === false);
+      keyOn = false; const before = calls.length;
+      await ping(NOW_AT);
+      t = await get(o2, C2);
+      check("with no Routes key: after pickup route null, straight-line distance and ETA, no call, no error", t.status === 200 && t.body.rider.location !== null && t.body.route === null && t.body.distance_km === Number(routeDistance.straightKm(NOW_AT, { lat: LAT, lng: LNG }).toFixed(2)) && t.body.eta_minutes === travel(routeDistance.straightKm(NOW_AT, { lat: LAT, lng: LNG })) && calls.length === before);
+      keyOn = true; pathAnswer = null; await db("order_tracking").where({ order_id: o2 }).update({ route_polyline: null, route_attempted_at: null, route_attempts: 0 });
+      t = await get(o2, C2);
+      check("a first Routes failure: route null, straight-line fallback", t.status === 200 && t.body.route === null && t.body.distance_km !== null && calls.length === before + 1);
+      await db("orders").where({ id: o3 }).update({ status: "cancelled", cancelled_at: new Date(), rider_id: R });
+      check("cancelled -> ended, rider null even if one was assigned", (await get(o3)).body.phase === "ended" && (await get(o3)).body.rider === null);
+
+      // --- dispatch is throttled on pings
+      await db("orders").where({ id: o2 }).update({ status: "delivered", delivered_at: new Date() });
+      const [R2] = await db("riders").insert({ name: "Throttle Rider", phone: "8500000792", status: "active", last_known_lat: KLAT, last_known_lng: LNG, wallet_balance: 0 });
+      await db("riders").where({ id: R }).update({ status: "inactive" });
+      const r2Tok = { token: signToken({ id: R2, type: "rider" }) };
+      await call(r2Tok, "PATCH", "/riders/me/location", { lat: KLAT, lng: LNG }); // dispatch runs (nothing waiting), starts the 15 s gap
+      const C3 = await mkCust("8000079003"); // a fresh customer: C2 now has a delivered, unrated order (the rating gate)
+      const o4 = await place(C3);
+      await db("orders").where({ id: o4 }).update({ status: "accepted" });
+      await call(r2Tok, "PATCH", "/riders/me/location", { lat: KLAT, lng: LNG });
+      check("a second ping within 15 s does not run the dispatch again (the 30 s tick / events cover it)", (await row(o4)).rider_id === null);
+
+      // --- rate limit routing + polyline maths
+      const live = (method, url) => isLiveRequest({ method, originalUrl: url });
+      check("only the tracking poll and the location ping use the live rate-limit bucket", live("GET", "/api/v1/orders/12/tracking") && live("GET", "/api/v1/orders/12/tracking?x=1") && live("PATCH", "/api/v1/riders/me/location") && !live("GET", "/api/v1/orders/12") && !live("POST", "/api/v1/riders/me/location") && !live("GET", "/api/v1/orders/12/status") && !live("GET", "/api/v1/orders/abc/tracking/../x"));
+      const sample = polyline.decode("_p~iF~ps|U_ulLnnqC_mqNvxq`@");
+      check("polyline decoding matches Google's published example", sample.length === 3 && sample[0].lat === 38.5 && sample[0].lng === -120.2 && sample[2].lat === 43.252 && sample[2].lng === -126.453);
+    } finally {
+      routeDistance.fetchPath = realFetchPath; routeDistance.hasKey = realHasKey;
+      for (const r of otherRiders) await db("riders").where({ id: r.id }).update({ status: r.status });
+      await new Promise((resolve) => server.close(resolve));
+    }
+  }
+
   console.log(`\n=== ${pass} passed, ${fail} failed ===`);
   process.exit(fail > 0 ? 1 : 0);
 }

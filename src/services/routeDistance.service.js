@@ -106,6 +106,46 @@ async function between(from, to) {
   return present(result, result.source);
 }
 
+/**
+ * The road PATH between two points for the live-tracking map: { polyline (encoded, precision 5), distance_m, duration_s } or null (no key,
+ * no answer, anything wrong). One billed call per travel mode tried; never cached here (liveTracking.service keeps it per order) and never throws.
+ */
+async function fetchPath(from, to) {
+  if (!apiKey()) return null;
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs());
+  try {
+    for (const mode of ["TWO_WHEELER", "DRIVE"]) {
+      try {
+        const res = await fetch(ROUTES_URL, {
+          method: "POST", signal: controller.signal,
+          headers: { "Content-Type": "application/json", "X-Goog-Api-Key": apiKey(), "X-Goog-FieldMask": "routes.distanceMeters,routes.duration,routes.polyline.encodedPolyline" },
+          body: JSON.stringify({
+            origin: { location: { latLng: { latitude: Number(from.lat), longitude: Number(from.lng) } } },
+            destination: { location: { latLng: { latitude: Number(to.lat), longitude: Number(to.lng) } } },
+            travelMode: mode,
+          }),
+        });
+        if (!res.ok) continue;
+        const body = await res.json().catch(() => null);
+        const route = body && Array.isArray(body.routes) ? body.routes[0] : null;
+        const polyline = route && route.polyline && route.polyline.encodedPolyline;
+        if (!polyline || !Number.isFinite(Number(route.distanceMeters))) continue;
+        const seconds = parseInt(String(route.duration || "").replace(/s$/, ""), 10);
+        return { polyline, distance_m: Math.round(Number(route.distanceMeters)), duration_s: Number.isFinite(seconds) ? seconds : null };
+      } catch (err) {
+        if (controller.signal.aborted) return null;
+        console.error(`[routes] ${mode} path request failed:`, err.message);
+      }
+    }
+    return null;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+const hasKey = () => Boolean(apiKey());
+
 /** Column values for orders.route_* from a between() result (distance rounded to 2 dp). */
 const orderColumns = (route) => ({
   route_distance_km: Number(route.distance_km.toFixed(2)),
@@ -143,4 +183,4 @@ async function ensureForOrder(order, restaurant, conn = db) {
   return route;
 }
 
-module.exports = { between, ensureForOrder, storedRoute, orderColumns, straightKm, fallbackFactor, ESTIMATE_TTL_MIN };
+module.exports = { between, ensureForOrder, storedRoute, orderColumns, straightKm, minutesFor, fallbackFactor, fetchPath, hasKey, ESTIMATE_TTL_MIN };

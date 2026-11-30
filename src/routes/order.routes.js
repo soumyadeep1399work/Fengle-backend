@@ -12,6 +12,7 @@ router.post("/:id/rate-rider", requireAuth(["customer"]), orders.rateRider);
 router.post("/:id/rate-restaurant", requireAuth(["customer"]), orders.rateRestaurant);
 router.post("/:id/skip-restaurant-rating", requireAuth(["customer"]), orders.skipRestaurantRating);
 router.get("/:id/rider", requireAuth(["customer"]), orders.getOrderRider);
+router.get("/:id/tracking", requireAuth(["customer"]), orders.getOrderTracking); // live delivery map (rider position), polled every few seconds
 router.get("/:id/invoice", requireAuth(["customer"]), orders.getOrderInvoice);
 router.get("/:id/invoice/pdf", requireAuth(["customer"]), orders.getOrderInvoicePdf);
 router.post("/:id/reorder", requireAuth(["customer"]), orders.reorder);

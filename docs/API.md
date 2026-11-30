@@ -241,7 +241,7 @@ Product decision (2026-09-21): a kitchen can add a category itself; nothing is r
 | GET | `/riders/me` | — | → `{ rider: { id, name, phone, vehicle_type, vehicle_number, status, wallet_balance, agreementRequired } }`. `name`/`vehicle_type`/`vehicle_number` are `null` until set — self-serve OTP signup only ever sets `name`, and only if passed on the first verify; the onboarding flow's vehicle step happens after that, via the next endpoint. |
 | PATCH | `/riders/me` | any of `{ name, vehicle_type, vehicle_number }` | Fills in what signup doesn't collect. `name` 1–120 chars (trimmed); `vehicle_type` one of `bike`\|`scooter`\|`bicycle`\|`car` or `null`; `vehicle_number` ≤30 chars or `null` to clear it. `phone` isn't editable (login identity). Empty body → 400. → the updated profile, same shape as `GET /riders/me`. |
 | PATCH | `/riders/me/availability` | `{ status: 'active'\|'inactive' }` | |
-| PATCH | `/riders/me/location` | `{ lat, lng }` | Foreground-only ping. |
+| PATCH | `/riders/me/location` | `{ lat, lng, heading?, speed?, accuracy?, recorded_at? }` | Position ping (see **Live delivery tracking**). |
 | GET | `/riders/me/orders` | — | Active assigned deliveries, each with `restaurant_name`/`restaurant_address`/`restaurant_lat`/`restaurant_lng` (no items — use `GET /orders/:id` for those). |
 | GET | `/riders/me/rate` | — | → `{ rate_per_km, min_earning_per_delivery }` — the live `RIDER_RATE_PER_KM`/`RIDER_MIN_EARNING_PER_DELIVERY` env values `settleRider()` actually pays with. Exists so a client-side earnings estimate never drifts once these placeholders are confirmed with the client and the env vars change. |
 | POST | `/riders/me/accept-agreement` | `multipart/form-data`, same contract as `POST /restaurants/me/accept-agreement` above. | See "In-app agreement + selfie verification" below. |
@@ -843,3 +843,33 @@ Client rule (2026-11-16): an ADMIN first LISTS which dishes a kitchen may sell (
 - Routing, cascade, the cart quote and order placement, the catalog (`GET /categories`, `/categories/:id`, `/categories/:id/items`, `/items/search|popular|deals`) and its `available` / `unavailable_reason`: a dish is in stock at a kitchen only if `is_listed` AND `is_available`. An unlisted dish counts as 'no kitchen has it' (it is not listed in the category dish lists at all).
 - Auto-list: when an admin prices a dish a kitchen created (`PATCH /items/:id` taking `awaiting_price` to false), the dish is listed for the creating kitchen (an existing on/off value is kept; with no row, a new row is created listed and OFF). A kitchen-created dish's own stock row starts unlisted. Pricing a dish no kitchen created lists nothing.
 - `GET /admin/restaurants` rows: `menu_listed_count` = live dishes listed for the kitchen, `menu_off_count` = how many of those the kitchen has switched off (unlisted dishes count as neither).
+
+## Live delivery tracking (Phase 2)
+
+The customer sees their rider's EXACT position from the moment the kitchen accepts until delivery (owner's decision, 2026-11-30; a waiting rider therefore shows roughly where the kitchen is). Still never returned to a customer: the kitchen's name, address or coordinates, and no route line or distance to the kitchen. Everything here is additive: `GET /orders/:id/status` and the one-time `eta_minutes` are unchanged for installed apps.
+
+### GET /orders/:id/tracking  (customer, own order; 401 / 403 / 404)
+
+```
+{ "status": "<order status>", "phase": "placed|finding_rider|to_pickup|at_pickup|to_customer|arrived|ended",
+  "rider": null | { "name", "phone", "location": null | { "lat", "lng", "heading": number|null, "age_seconds": int } },
+  "destination": { "lat", "lng" }, "route": null | { "polyline": "<Google encoded polyline, precision 5>" },
+  "distance_km": number|null, "eta_minutes": int|null, "delayed": bool, "poll_after_ms": 3000 }
+```
+
+- All numbers are JSON numbers; `Cache-Control: no-store`.
+- **phase**: `placed`; accepted without a rider = `finding_rider`; accepted with a rider = `to_pickup`; `at_pickup` once the rider pressed Reached Restaurant or is within 100 m of the kitchen; picked_up / on_the_way = `to_customer`; `arrived` once Reached Customer; delivered / cancelled = `ended` (rider, route, distance_km, eta_minutes null).
+- **rider** only while accepted / picked_up / on_the_way and only the rider assigned to this order. **location** is null when: the rider has not pinged since this feature, the position is older than 10 minutes, or the rider is carrying a DIFFERENT order first (admin reassign can give one rider two active orders: an order not yet picked up while another is carried, or the later-picked-up of two carried ones, shows name and phone but no position, distance or route, and its phase does not use the position).
+- **route**: only after pickup, rider -> customer. Null with no Routes key or no successful fetch yet.
+- **distance_km** (2 dp): after pickup the remaining road distance along the route (straight line rider -> destination when there is no route); before pickup the straight line rider -> destination; null without a position (including placed / finding_rider).
+- **eta_minutes** (min 1): before pickup `max(prep left, rider -> kitchen travel) + kitchen -> drop route duration` (prep = the middle of the slowest category's min-max, counted from Start preparing or acceptance, 0 once Marked ready; a placed order shows the full prep); after pickup the remaining share of the route duration (straight-line estimate without a route; the one-time pickup ETA counted down without a position); 1 once arrived; null when ended.
+- **delayed**: the predicted arrival is more than 5 minutes after the first estimate this order was given (stored at the first tracking read once accepted). False while placed and once arrived.
+- **Google cost**: never a call per poll. The route is fetched at the first poll after pickup, refetched only if the rider is more than 100 m off it or it is 3 minutes old, at least 30 s apart, at most 20 times per order. Table `order_tracking`.
+
+### PATCH /riders/me/location
+
+`{ lat, lng, heading?, speed?, accuracy?, recorded_at? }` -> `{ message: "Location updated" }` (`ignored: true` when `recorded_at` is older than the stored one and that one arrived within the last 2 minutes). `lat`/`lng` required and range-checked (400). `heading` 0-360, anything else (e.g. -1) = unknown. `recorded_at` ISO string or epoch ms, clamped to at most a minute ahead. `speed` and `accuracy` are accepted, not stored. Older apps sending only lat/lng work unchanged. Pings no longer run the waiting-order dispatch every time: only a rider with no delivery, at most once per 15 s (immediately on the rider's first ever position); the 30 s tick and delivery events still run it.
+
+### Rate limit and logging
+
+The tracking poll and the location ping have their own per-IP bucket (`RATE_LIMIT_LIVE_PER_MIN`, default 6000) and do not count against the general 1200/min one. Their successful requests are not written to the access log.
