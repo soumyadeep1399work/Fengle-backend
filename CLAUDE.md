@@ -71,10 +71,15 @@ Brand name: **Fengle**. Palette: deep violet (#4B18A6-ish) + turmeric gold
   Real phone number, no masking/telephony-proxy vendor on either side — a
   known gap noted in `docs/API.md`, not something either calling direction
   changes.
-- **No live GPS map tracking in Phase 1.** Delivery status is shown via
-  discrete steps only: Order Placed → Accepted → Picked Up → On the Way →
-  Delivered, pushed as notifications. A one-time ETA estimate is set at
-  pickup and does NOT continuously update. Live GPS tracking is Phase 2.
+- **Live delivery tracking (Phase 2, owner's decision 2026-11-30; replaces the Phase 1 "no live GPS" rule).** The customer sees the assigned
+  rider's EXACT position on a map from the moment the kitchen accepts until delivery (`GET /orders/:id/tracking`,
+  `liveTracking.service.js`). The owner accepted that a waiting rider therefore shows roughly where the kitchen is. STILL NEVER: the
+  kitchen's name, address or coordinates in anything a customer reads, and no route line or distance to the kitchen (the road route is
+  only rider → the customer's own address, after pickup). Privacy limits that must stay: only the rider of that order while
+  accepted/picked_up/on_the_way; no position while the rider carries a different order first (admin reassign can give one rider two);
+  none older than 10 minutes. Google Routes cost: never a call per poll (cached per order, >100 m off route or 3 min, 30 s apart, 20 max
+  per order). The discrete steps and push notifications remain; `eta_minutes` (one-time, set at pickup) and `/orders/:id/status` are
+  unchanged for installed apps.
 - **Rider navigation uses a "Navigate" button that deep-links to Google
   Maps** — there is no in-app map/turn-by-turn built into the rider panel.
 - **Minimum order value**: ₹50. No maximum.
@@ -479,9 +484,10 @@ Panel, backend order/routing/clubbing engine, Razorpay integration
 (UPI/card/COD), basic wallet, GST invoicing, status-based delivery updates.
 
 **Explicitly OUT of Phase 1** — do not build these now even if they seem
-easy: iOS app, live GPS map tracking, live chat/ticketing, AI intro-video
-clip, rider bonus engine, 2FA, advanced analytics dashboards, full
-marketing website.
+easy: iOS app, live chat/ticketing, AI intro-video clip, rider bonus
+engine, 2FA, advanced analytics dashboards, full marketing website.
+(Live GPS map tracking was on this list; it became the first Phase 2
+feature on 2026-11-30, see the "Live delivery tracking" rule above.)
 
 (Stale note removed 2026-09-27: this used to say restaurant item-creation
 was Admin-only for Phase 1. It isn't — restaurants have always been able to
