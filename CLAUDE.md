@@ -71,15 +71,20 @@ Brand name: **Fengle**. Palette: deep violet (#4B18A6-ish) + turmeric gold
   Real phone number, no masking/telephony-proxy vendor on either side — a
   known gap noted in `docs/API.md`, not something either calling direction
   changes.
-- **Live delivery tracking (Phase 2, owner's decision 2026-11-30; replaces the Phase 1 "no live GPS" rule).** The customer sees the assigned
-  rider's EXACT position on a map from the moment the kitchen accepts until delivery (`GET /orders/:id/tracking`,
-  `liveTracking.service.js`). The owner accepted that a waiting rider therefore shows roughly where the kitchen is. STILL NEVER: the
-  kitchen's name, address or coordinates in anything a customer reads, and no route line or distance to the kitchen (the road route is
-  only rider → the customer's own address, after pickup). Privacy limits that must stay: only the rider of that order while
-  accepted/picked_up/on_the_way; no position while the rider carries a different order first (admin reassign can give one rider two);
-  none older than 10 minutes. Google Routes cost: never a call per poll (cached per order, >100 m off route or 3 min, 30 s apart, 20 max
-  per order). The discrete steps and push notifications remain; `eta_minutes` (one-time, set at pickup) and `/orders/:id/status` are
-  unchanged for installed apps.
+- **Live delivery tracking (Phase 2; owner's decisions 2026-11-30, changed 2026-12-04; replaces the Phase 1 "no live GPS" rule).** The
+  customer sees the assigned rider's EXACT position on a map FROM PICKUP until delivery (`GET /orders/:id/tracking`,
+  `liveTracking.service.js`). BEFORE pickup there is no position, distance or route (the app shows an animation), so a waiting rider
+  never reveals the kitchen; rider name/phone, phase and ETA are still given. STILL NEVER: the kitchen's name, address or coordinates in
+  anything a customer reads; the road route is only rider → the customer's own address. Privacy limits that must stay: only the rider of
+  that order; no position while the rider carries a different order first (admin reassign can give one rider two); none older than 10
+  minutes. Google Routes cost: never a call per poll (cached per order, >100 m off route or 3 min, 30 s apart, 20 max per order). The
+  discrete steps and push notifications remain; `eta_minutes` (one-time, set at pickup) and `/orders/:id/status` are unchanged for
+  installed apps. The Rider app pings its position from assignment until delivered/cancelled.
+- **Customer refunds** (2026-12-04): Fengle credits by default; the customer may choose bank / UPI (`/profile/refund-settings`). EVERY order
+  refund goes through `refunds.recordRefund` (table `order_refunds`); never call `wallet.recordCustomerRefund` for an order refund
+  directly. Bank only for money paid online (credits are not refundable to a bank), `pending` until an admin transfers it by hand and
+  marks it paid (`/admin/refunds`). Account numbers encrypted with `BANK_DATA_KEY`; customers see the last 4 only. Reports (finance,
+  kitchen sales) read `order_refunds`, not wallet notes.
 - **Rider navigation uses a "Navigate" button that deep-links to Google
   Maps** — there is no in-app map/turn-by-turn built into the rider panel.
 - **Minimum order value**: ₹50. No maximum.
