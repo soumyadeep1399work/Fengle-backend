@@ -7385,6 +7385,14 @@ async function main() {
       check("a failing send never affects the refund, and the log names the push host and the network codes", (await rowOf(o4)).status === "pending" && logged.some((l) => l.includes("fcm.googleapis.com") && l.includes("ETIMEDOUT,ENETUNREACH") && !l.includes("refund-push-test")));
       behaviour = () => {};
 
+      // the real sender (library stubbed): IPv4-only agent and a timeout, or Apple's push service is unreachable from the server
+      const lib = require("web-push");
+      const realLibSend = lib.sendNotification;
+      let seen = null;
+      lib.sendNotification = async (subscription, payload, options) => { seen = options; return { statusCode: 201 }; };
+      try { await realSend({ endpoint: "https://web.push.apple.com/test", keys: { p256dh: "p", auth: "a" } }, "{}", { TTL: 60, urgency: "normal" }); } finally { lib.sendNotification = realLibSend; }
+      check("every real send goes over IPv4 only with a timeout, keeping the TTL and urgency", seen && seen.agent.options.family === 4 && seen.timeout === 10000 && seen.TTL === 60 && seen.urgency === "normal");
+
       delete process.env.WEB_PUSH_PUBLIC_KEY; delete process.env.WEB_PUSH_PRIVATE_KEY;
       sent.length = 0;
       await refund(await mkOrder(upiCust));

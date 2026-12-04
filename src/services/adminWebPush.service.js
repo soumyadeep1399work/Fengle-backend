@@ -1,3 +1,4 @@
+const https = require("https");
 const db = require("../config/db");
 const push = require("./push.service");
 
@@ -33,12 +34,18 @@ function endpointAllowed(raw) {
 const publicKey = () => process.env.WEB_PUSH_PUBLIC_KEY || null;
 const configured = () => Boolean(process.env.WEB_PUSH_PUBLIC_KEY && process.env.WEB_PUSH_PRIVATE_KEY);
 
+// Push services are reached over IPv4 only, on purpose. Node 20 tries each address for just 250 ms before moving on; Apple's service
+// (web.push.apple.com: iPhone / Safari admins) takes ~800 ms to connect from our server, and the IPv6 attempts fail outright (the server has no
+// IPv6 route), so every Apple alert died with an AggregateError. A single family turns that racing off. Found on prod 2026-12-04.
+const pushAgent = new https.Agent({ family: 4 });
+const SEND_TIMEOUT_MS = 10000;
+
 /** The only place that talks to the web-push library; the tests replace `sender.send`. */
 const sender = {
   async send(subscription, payload, options) {
     const webpush = require("web-push");
     webpush.setVapidDetails(process.env.WEB_PUSH_SUBJECT || "mailto:support@fengle.in", process.env.WEB_PUSH_PUBLIC_KEY, process.env.WEB_PUSH_PRIVATE_KEY);
-    return webpush.sendNotification(subscription, payload, options);
+    return webpush.sendNotification(subscription, payload, { ...options, agent: pushAgent, timeout: SEND_TIMEOUT_MS });
   },
 };
 
