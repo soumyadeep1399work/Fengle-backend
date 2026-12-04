@@ -1,4 +1,6 @@
 const db = require("../config/db");
+const refunds = require("../services/refunds.service");
+const bank = require("../services/riderBank.service");
 const { CUSTOMER_TERMS_VERSION, customerAgreementRequired } = require("../utils/customerTerms");
 const { issueOtp, checkOtp } = require("../services/otpDelivery.service");
 
@@ -167,4 +169,28 @@ async function acceptAgreement(req, res) {
   res.json({ agreementAcceptedAt: acceptedAt.toISOString() });
 }
 
-module.exports = { getMyProfile, updateMyProfile, requestPhoneChange, verifyPhoneChange, updatePreferences, setDefaultAddress, acceptAgreement };
+// ---- Where this customer's refunds go (refunds.service.js): Fengle credits by default, or their bank / UPI ----
+const refundFail = (res, err) => {
+  if (err instanceof refunds.RefundError || err instanceof bank.BankError) return res.status(err.status).json({ error: err.message, ...(err.code ? { code: err.code } : {}) });
+  throw err;
+};
+
+/** GET /profile/refund-settings -> { method: "credits"|"bank", account: null | { type, account_holder_name, upi_id, account_number_last4, ifsc } } */
+async function getRefundSettings(req, res) {
+  res.set("Cache-Control", "no-store");
+  res.json(await refunds.getSettings(req.auth.id));
+}
+
+/** PUT /profile/refund-settings { method, account? } - `account` omitted keeps the saved one. */
+async function putRefundSettings(req, res) {
+  try {
+    res.json(await refunds.saveSettings(req.auth.id, req.body));
+  } catch (err) { return refundFail(res, err); }
+}
+
+/** DELETE /profile/refund-settings/account - removes the saved account; refunds go to credits. */
+async function deleteRefundAccount(req, res) {
+  res.json(await refunds.removeAccount(req.auth.id));
+}
+
+module.exports = { getMyProfile, updateMyProfile, requestPhoneChange, verifyPhoneChange, updatePreferences, setDefaultAddress, acceptAgreement, getRefundSettings, putRefundSettings, deleteRefundAccount };

@@ -14,5 +14,9 @@ router.post("/phone/verify-change", limits.otpVerify, profile.verifyPhoneChange)
 router.patch("/preferences", profile.updatePreferences);
 router.patch("/default-address", profile.setDefaultAddress);
 router.post("/accept-agreement", profile.acceptAgreement);
+// Where this customer's refunds go: Fengle credits (default) or their bank / UPI.
+router.get("/refund-settings", profile.getRefundSettings);
+router.put("/refund-settings", profile.putRefundSettings);
+router.delete("/refund-settings/account", profile.deleteRefundAccount);
 
 module.exports = router;

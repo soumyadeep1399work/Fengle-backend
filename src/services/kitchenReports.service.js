@@ -1,5 +1,4 @@
 const db = require("../config/db");
-const wallet = require("./wallet.service");
 const settlement = require("./restaurantSettlement.service");
 const { parseRange, dayKey } = require("../utils/reportRange");
 
@@ -94,8 +93,9 @@ async function dailyFigures(restaurantId, from, to) {
   const cancelled = await db("orders as o").where({ "o.restaurant_id": restaurantId, "o.status": "cancelled" }).where("o.cancelled_at", ">=", t0).where("o.cancelled_at", "<=", t1).modify(notAbandoned).select("o.cancelled_at", "o.item_total");
   cancelled.forEach((r) => bump(r.cancelled_at, (d) => { d.orders_cancelled += 1; d.cancelled_value += Number(r.item_total); }));
 
-  const refunds = await db("wallet_ledger as w").join("orders as o", "o.id", "w.related_order_id")
-    .where({ "o.restaurant_id": restaurantId, "w.owner_type": "customer", "w.reason": "order_refund", "w.notes": wallet.DROPPED_ITEMS_REFUND_NOTE })
+  // From order_refunds (credits and bank alike): a bank-routed refund never appears in the wallet.
+  const refunds = await db("order_refunds as w").join("orders as o", "o.id", "w.order_id")
+    .where({ "o.restaurant_id": restaurantId, "w.kind": "dropped_items" })
     .where("w.created_at", ">=", t0).where("w.created_at", "<=", t1).select("w.created_at", "w.amount");
   refunds.forEach((r) => bump(r.created_at, (d) => { d.refunded_value += Number(r.amount); }));
 

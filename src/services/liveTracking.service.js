@@ -4,9 +4,10 @@ const polyline = require("../utils/polyline");
 const categoryService = require("./category.service");
 
 /**
- * Live delivery tracking for the CUSTOMER (GET /orders/:id/tracking, Phase 2). The customer sees their rider's exact position from the moment
- * the kitchen accepts until delivery (the owner's decision, 2026-11-30). What is still never returned: the kitchen's name or coordinates, and
- * no route line or distance to it - the road route is only ever rider -> the customer's own address, after pickup.
+ * Live delivery tracking for the CUSTOMER (GET /orders/:id/tracking, Phase 2). The customer sees their rider's exact position FROM PICKUP until
+ * delivery (owner's decision 2026-12-04, replacing "from acceptance": before pickup the app shows an animation, so a waiting rider never
+ * reveals the kitchen). Never returned: the kitchen's name or coordinates, any position, route or distance before pickup; the road route is
+ * only ever rider -> the customer's own address.
  *
  * Privacy limits on the position:
  *   - only while this order is accepted / picked_up / on_the_way, only the rider assigned to THIS order;
@@ -144,7 +145,8 @@ async function snapshot(order, now = Date.now()) {
     }
     if (phase === "arrived") eta = 1;
   } else {
-    if (position) distanceKm = routeDistance.straightKm(position, destination);
+    // Before pickup the customer gets no position and no distance (an animation is shown instead, and a waiting rider must not show where
+    // the kitchen is). The position is still used here for the phase and the ETA only.
     const prep = await prepMinutes(order.id);
     const startedAt = order.status === "accepted" ? ms(order.preparation_started_at) || ms(order.accepted_at) : null;
     const prepLeft = order.ready_at ? 0 : Math.max(0, prep - (startedAt ? (now - startedAt) / 60000 : 0));
@@ -170,7 +172,7 @@ async function snapshot(order, now = Date.now()) {
   return {
     ...base,
     phase,
-    rider: riderRow ? { name: riderRow.name, phone: riderRow.phone, location: position } : null,
+    rider: riderRow ? { name: riderRow.name, phone: riderRow.phone, location: carried ? position : null } : null,
     route,
     distance_km: distanceKm === null ? null : Number(distanceKm.toFixed(2)),
     eta_minutes: etaMinutes,

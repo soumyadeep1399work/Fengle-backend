@@ -1181,6 +1181,7 @@ async function main() {
   await orderController.placeOrder(fakeReq({ items: [{ item_id: fishCurryId, quantity: 1 }], delivery_lat: 22.5805, delivery_lng: 88.4605, delivery_address: "Test", payment_method: "cod", coupon_code: "SAVE10PCT" }, {}, { id: customerId, type: "customer" }), cancelCouponOrderRes);
   const cancelCouponOrderId = cancelCouponOrderRes.body.order.id;
   check("redemption exists right after placing", Number((await db("coupon_redemptions").where({ order_id: cancelCouponOrderId }).count({ n: "*" }).first()).n) === 1);
+  await db("orders").where({ id: cancelCouponOrderId }).update({ created_at: new Date(Date.now() + 2000) }); // the 1 s test window + whole-second times made this cancel flaky
   await orderController.cancelOrder(fakeReq({}, { id: cancelCouponOrderId }, { id: customerId, type: "customer" }), fakeRes());
   check("cancelling voids the redemption (coupon freed up again)", Number((await db("coupon_redemptions").where({ order_id: cancelCouponOrderId }).count({ n: "*" }).first()).n) === 0);
 
@@ -1538,6 +1539,10 @@ async function main() {
         ["POST", "/admin/orders/999999/reassign-rider", {}, STAFF],
         ["POST", "/admin/orders/999999/mark-delivered", {}, STAFF],
         ["PATCH", "/admin/restaurants/999999/menu/999999", {}, STAFF],
+        ["GET", "/admin/refunds", null, ALL],
+        ["POST", "/admin/refunds/999999/mark-paid", {}, STAFF],
+        ["POST", "/admin/refunds/999999/move-to-credits", {}, STAFF],
+        ["POST", "/admin/refunds/999999/move-to-bank", {}, STAFF],
         ["GET", "/admin/restaurants/999999/menu", null, ALL],
         ["GET", "/admin/push/public-key", null, ALL],
         ["GET", "/admin/push/subscriptions/me", null, ALL],
@@ -2327,6 +2332,7 @@ async function main() {
       const E = await mkOrder({ status: "delivered", payment_method: "cod", payment_status: "paid", item_total: 900, delivery_fee: 50, cgst_amount: 25, sgst_amount: 24, grand_total: 999, commission_amount: 100, rider_payout: 70, created_at: new Date("2026-03-31T19:00:00Z"), delivered_at: new Date("2026-03-31T20:00:00Z") }); // 00:30 IST on 1 April
       await db("order_items").insert({ order_id: A, item_id: fishCurryId, item_name: "Fish Curry", category_id: bengaliCatId, quantity: 2, unit_price: 150, list_price: 200, subtotal: 300 });
       await db("wallet_ledger").insert({ owner_type: "customer", owner_id: finCust, entry_type: "credit", amount: 10, balance_after: 10, reason: "order_refund", related_order_id: A, notes: "dropped item" });
+      await db("order_refunds").insert({ order_id: A, customer_id: finCust, amount: 10, method: "credits", status: "credited", kind: "dropped_items", reason: "dropped item" });
 
       const feePct = financeSvc.gatewayFeePercent();
       const gateway = Number(((430 * feePct) / 100).toFixed(2));
@@ -4915,6 +4921,10 @@ async function main() {
         { owner_type: "customer", owner_id: cust, entry_type: "credit", amount: 50, reason: "order_refund", related_order_id: o3, notes: "Item(s) unavailable at accept time", balance_after: 50, created_at: ist("2026-03-11", 10) },
         { owner_type: "customer", owner_id: cust, entry_type: "credit", amount: 250, reason: "order_refund", related_order_id: o5, notes: "Customer cancellation", balance_after: 300, created_at: ist("2026-03-12", 11) },
       ]);
+      await db("order_refunds").insert([
+        { order_id: o3, customer_id: cust, amount: 50, method: "credits", status: "credited", kind: "dropped_items", created_at: ist("2026-03-11", 10) },
+        { order_id: o5, customer_id: cust, amount: 250, method: "credits", status: "credited", kind: "customer_cancel", created_at: ist("2026-03-12", 11) },
+      ]);
       await db("restaurant_adjustments").insert([
         { restaurant_id: K, amount: 100, reason: "Goodwill for a late payout", created_at: ist("2026-03-12", 15) },
         { restaurant_id: K, amount: -40, reason: "Packaging deduction", created_at: ist("2026-03-14", 15) },
@@ -6973,25 +6983,20 @@ async function main() {
       // --- pings
       const ping = (body) => call(rTok, "PATCH", "/riders/me/location", body);
       const FAR = { lat: LAT + 0.03, lng: LNG };
+      const stored = () => db("riders").where({ id: R }).first();
       const p1 = await ping({ ...FAR, heading: 90.5, speed: 4.2, accuracy: 12, recorded_at: new Date().toISOString() });
       t = await get(o1);
-      const loc = t.body.rider.location;
-      check("a ping with heading/speed/accuracy/recorded_at: location { lat, lng, heading, age_seconds } as numbers", p1.status === 200 && near(loc.lat, FAR.lat) && near(loc.lng, FAR.lng) && loc.heading === 90.5 && Number.isInteger(loc.age_seconds) && loc.age_seconds >= 0 && loc.age_seconds < 5);
-      const straightToDest = routeDistance.straightKm(FAR, { lat: LAT, lng: LNG });
-      check("before pickup distance_km is the straight line rider -> the CUSTOMER (not the kitchen), route null, no Google call", t.body.distance_km === Number(straightToDest.toFixed(2)) && t.body.route === null && calls.length === 0 && secretFree(t.text));
-      check("before pickup ETA = max(prep left, rider->kitchen) + kitchen->drop", t.body.eta_minutes >= Math.max(24, travel(routeDistance.straightKm(FAR, { lat: KLAT, lng: LNG }))) + dropMin && t.body.eta_minutes <= 25 + dropMin + 1);
+      let rr = await stored();
+      check("a ping with heading/speed/accuracy/recorded_at is stored (position, heading, server time)", p1.status === 200 && near(rr.last_known_lat, FAR.lat) && Number(rr.last_location_heading) === 90.5 && rr.last_location_at !== null);
+      check("BEFORE pickup the customer gets no position, no distance, no route and no Google call - only the rider's name and phone", t.body.rider.name === "Track Rider" && t.body.rider.phone === "8500000791" && t.body.rider.location === null && t.body.distance_km === null && t.body.route === null && calls.length === 0 && secretFree(t.text) && !t.text.includes(String(FAR.lat.toFixed(4))));
+      check("before pickup ETA still counts the rider's way to the kitchen: max(prep left, rider->kitchen) + kitchen->drop", t.body.eta_minutes >= Math.max(24, travel(routeDistance.straightKm(FAR, { lat: KLAT, lng: LNG }))) + dropMin && t.body.eta_minutes <= 25 + dropMin + 1);
       const older = await ping({ lat: LAT + 0.2, lng: LNG, recorded_at: new Date(Date.now() - 60000).toISOString() });
-      check("a ping recorded BEFORE the stored one is ignored (position unchanged)", older.status === 200 && older.body.ignored === true && near((await get(o1)).body.rider.location.lat, FAR.lat));
+      check("a ping recorded BEFORE the stored one is ignored (position unchanged)", older.status === 200 && older.body.ignored === true && near((await stored()).last_known_lat, FAR.lat));
       await ping({ ...FAR, heading: -1 });
-      check("old apps (lat/lng only) keep working; heading -1 / missing reads as null", (await get(o1)).body.rider.location.heading === null);
+      check("old apps (lat/lng only) keep working; heading -1 / missing is stored as unknown", (await stored()).last_location_heading === null);
       check("bad coordinates -> 400, missing -> 400", (await ping({ lat: 999, lng: LNG })).status === 400 && (await ping({ lat: "abc", lng: LNG })).status === 400 && (await ping({ lat: LAT })).status === 400);
       await ping({ ...FAR, recorded_at: Date.now() + 86400000 });
-      check("a recorded_at far in the future is clamped to about now", new Date((await db("riders").where({ id: R }).first()).last_location_recorded_at).getTime() < Date.now() + 70000);
-      await db("riders").where({ id: R }).update({ last_location_at: new Date(Date.now() - 45000) });
-      check("age_seconds counts from when the server received it", Math.abs((await get(o1)).body.rider.location.age_seconds - 45) <= 2);
-      await db("riders").where({ id: R }).update({ last_location_at: new Date(Date.now() - 11 * 60000) });
-      t = await get(o1);
-      check("a position older than 10 minutes is not shown (location and distance null)", t.body.rider.location === null && t.body.distance_km === null);
+      check("a recorded_at far in the future is clamped to about now", new Date((await stored()).last_location_recorded_at).getTime() < Date.now() + 70000);
 
       // --- at the kitchen
       await ping({ lat: KLAT + 0.0005, lng: LNG }); // ~55 m
@@ -7010,6 +7015,15 @@ async function main() {
       const picked = await call(rTok, "POST", `/orders/${o1}/picked-up`, {});
       t = await get(o1);
       check("picked up: to_customer, the road polyline from the rider's position to the customer, ONE Google call", picked.status === 200 && t.body.phase === "to_customer" && t.body.route.polyline === pathAnswer.polyline && calls.length === 1 && near(calls[0].from.lat, NOW_AT.lat) && near(calls[0].to.lat, LAT));
+      const loc = t.body.rider.location;
+      check("FROM PICKUP the position appears: { lat, lng, heading, age_seconds } as numbers", near(loc.lat, NOW_AT.lat) && near(loc.lng, NOW_AT.lng) && loc.heading === null && Number.isInteger(loc.age_seconds) && loc.age_seconds >= 0 && loc.age_seconds < 5);
+      await db("riders").where({ id: R }).update({ last_location_at: new Date(Date.now() - 45000) });
+      check("age_seconds counts from when the server received it", Math.abs((await get(o1)).body.rider.location.age_seconds - 45) <= 2);
+      await db("riders").where({ id: R }).update({ last_location_at: new Date(Date.now() - 11 * 60000) });
+      const gone = await get(o1);
+      check("a position older than 10 minutes is not shown (location and distance null)", gone.body.rider.location === null && gone.body.distance_km === null);
+      await ping({ ...NOW_AT, heading: 180 });
+      check("heading comes through on the map", (await get(o1)).body.rider.location.heading === 180);
       check("distance_km = remaining road distance along the route; ETA = remaining share of the route duration", Math.abs(t.body.distance_km - routeDistance.straightKm(NOW_AT, { lat: LAT, lng: LNG })) < 0.02 && t.body.eta_minutes === 10);
       await ping({ lat: LAT + 0.004, lng: LNG });
       t = await get(o1);
@@ -7098,6 +7112,192 @@ async function main() {
       check("polyline decoding matches Google's published example", sample.length === 3 && sample[0].lat === 38.5 && sample[0].lng === -120.2 && sample[2].lat === 43.252 && sample[2].lng === -126.453);
     } finally {
       routeDistance.fetchPath = realFetchPath; routeDistance.hasKey = realHasKey;
+      for (const r of otherRiders) await db("riders").where({ id: r.id }).update({ status: r.status });
+      await new Promise((resolve) => server.close(resolve));
+    }
+  }
+
+  console.log("\n--- Test 80: Customer refund choice (Fengle credits or bank / UPI), one seam for every refund, admin pay / move ---");
+  {
+    const http = require("http");
+    const bcrypt = require("bcrypt");
+    const { signToken } = require("./src/utils/jwt");
+    const app = require("./src/app");
+    const push = require("./src/services/push.service");
+    const kitchenReports = require("./src/services/kitchenReports.service");
+    const devtools = require("./src/services/devtools.service");
+    const { recordCapturedPayment } = require("./src/controllers/razorpayWebhook.controller");
+    const server = await new Promise((resolve) => { const s = http.createServer(app).listen(0, () => resolve(s)); });
+    const base = `http://127.0.0.1:${server.address().port}/api/v1`;
+    const call = async (who, method, p, body) => {
+      const r = await fetch(base + p, { method, headers: { ...(who ? { Authorization: `Bearer ${who.token}` } : {}), ...(body !== undefined ? { "Content-Type": "application/json" } : {}) }, body: body !== undefined ? JSON.stringify(body) : undefined });
+      const text = await r.text();
+      let json = null; try { json = JSON.parse(text); } catch { /* none */ }
+      return { status: r.status, body: json, text };
+    };
+    const savedKey = process.env.BANK_DATA_KEY;
+    const realSend = push.sendToOwner;
+    const pushes = [];
+    push.sendToOwner = async (type, id, msg) => { pushes.push({ type, id, ...msg }); };
+    const flush = () => new Promise((resolve) => setTimeout(resolve, 250));
+    const otherRiders = await db("riders").select("id", "status");
+    try {
+      await db("riders").update({ status: "inactive" });
+      await db("riders").insert({ name: "Refund Rider", phone: "8500000800", status: "active", last_known_lat: 24.25, last_known_lng: 90.15, wallet_balance: 0 });
+      const LAT = 24.25, LNG = 90.15;
+      const [cat] = await db("categories").insert({ name: "Refund Cat" });
+      const mkDish = async (name) => (await db("items").insert({ category_id: cat, name, price: 100, vendor_cost: 60, created_by_type: "admin" }))[0];
+      const d1 = await mkDish("Refund Dish One"), d2 = await mkDish("Refund Dish Two");
+      const [K] = await db("restaurants").insert({ name: "Refund Kitchen", phone: "8700080001", address: "Newtown", lat: LAT + 0.003, lng: LNG, radius_km: 5, status: "active" });
+      await db("restaurant_categories").insert({ restaurant_id: K, category_id: cat });
+      for (const d of [d1, d2]) await db("restaurant_items").insert({ restaurant_id: K, item_id: d, is_listed: true, is_available: true });
+      const kTok = { token: signToken({ id: K, type: "restaurant" }) };
+      const mkAdmin = async (name, role) => {
+        const [id] = await db("admins").insert({ name, email: `${name.replace(/\s/g, "")}@refund.test`, password_hash: await bcrypt.hash("a-long-password-1", 4), role });
+        return { id, token: signToken({ id, type: "admin" }) };
+      };
+      const ops = await mkAdmin("Refund Ops", "ops"), sup = await mkAdmin("Refund Support", "support"), boss = await mkAdmin("Refund Boss", "super_admin");
+      const mkCust = async (phone) => { const [id] = await db("users").insert({ name: `Refund Customer ${phone}`, phone, wallet_balance: 0 }); return { id, token: signToken({ id, type: "customer" }) }; };
+      const C = await mkCust("8000080001"), PLAIN = await mkCust("8000080002");
+      const wallet = async (c) => Number((await db("users").where({ id: c.id }).first()).wallet_balance);
+      const place = async (c, method, dishes = [d1]) => {
+        const r = fakeRes();
+        await orderController.placeOrder(fakeReq({ items: dishes.map((d) => ({ item_id: d, quantity: 1 })), delivery_lat: LAT, delivery_lng: LNG, delivery_address: "Refund Street", payment_method: method }, {}, { id: c.id, type: "customer" }), r);
+        return r.body.order.id;
+      };
+      const paidOnline = async (c, dishes, method = "upi") => {
+        const id = await place(c, method, dishes);
+        const r = fakeRes();
+        await orderController.confirmPayment(fakeReq({ razorpay_payment_id: `pay_rf_${id}`, razorpay_signature: "dev" }, { id: String(id) }, { id: c.id, type: "customer" }), r);
+        return id;
+      };
+      const rowsOf = (orderId) => db("order_refunds").where({ order_id: orderId });
+      const settings = (c = C) => call(c, "GET", "/profile/refund-settings");
+      const put = (body, c = C) => call(c, "PUT", "/profile/refund-settings", body);
+      const upi = { type: "upi", account_holder_name: "Asha Sen", upi_id: "asha@okbank" };
+      const bankAcc = { type: "bank", account_holder_name: "Asha Sen", account_number: "123456789012", ifsc: "hdfc0001234" };
+
+      // The suite runs with a 1 s cancel window and stored times are whole seconds: move the order's clock forward so a slow run can't miss it.
+      const cancel = async (c, id) => { await db("orders").where({ id }).update({ created_at: new Date(Date.now() + 2000) }); return call(c, "POST", `/orders/${id}/cancel`, {}); };
+      // --- settings
+      process.env.BANK_DATA_KEY = "b".repeat(64);
+      let r = await settings();
+      check("default: { method: 'credits', account: null }; 401 without a token, 403 for other roles", r.status === 200 && JSON.stringify(r.body) === JSON.stringify({ method: "credits", account: null }) && (await call(null, "GET", "/profile/refund-settings")).status === 401 && (await call(ops, "GET", "/profile/refund-settings")).status === 403);
+      check("method 'bank' with no account saved or sent -> 400 account_required; a bad method -> 400", (await put({ method: "bank" })).body.code === "account_required" && (await put({ method: "cash" })).status === 400);
+      check("bad UPI / account number / IFSC / holder / type -> 400", (await put({ method: "bank", account: { ...upi, upi_id: "nope" } })).status === 400 && (await put({ method: "bank", account: { ...bankAcc, account_number: "12" } })).status === 400 && (await put({ method: "bank", account: { ...bankAcc, ifsc: "X" } })).status === 400 && (await put({ method: "bank", account: { ...upi, account_holder_name: "a" } })).status === 400 && (await put({ method: "bank", account: { type: "cheque" } })).status === 400);
+      delete process.env.BANK_DATA_KEY;
+      check("without BANK_DATA_KEY an account cannot be saved (503) and nothing is written", (await put({ method: "bank", account: bankAcc })).status === 503 && !(await db("customer_refund_settings").where({ customer_id: C.id }).first()));
+      process.env.BANK_DATA_KEY = "b".repeat(64);
+      r = await put({ method: "bank", account: bankAcc });
+      const row = await db("customer_refund_settings").where({ customer_id: C.id }).first();
+      check("bank account saved: only the last 4 digits come back; the number is encrypted in the database", r.status === 200 && r.body.method === "bank" && JSON.stringify(r.body.account) === JSON.stringify({ type: "bank", account_holder_name: "Asha Sen", upi_id: null, account_number_last4: "9012", ifsc: "HDFC0001234" }) && !r.text.includes("123456789012") && !String(row.account_number_enc).includes("123456789012"));
+      r = await put({ method: "credits" });
+      check("switching to credits keeps the saved account; back to bank without sending it uses the saved one", r.body.method === "credits" && r.body.account.account_number_last4 === "9012" && (await put({ method: "bank" })).body.method === "bank");
+      pushes.length = 0;
+      r = await put({ method: "bank", account: upi });
+      await flush();
+      check("replacing it with a UPI id: unused fields null, and the customer is told their refund account changed", JSON.stringify(r.body.account) === JSON.stringify({ type: "upi", account_holder_name: "Asha Sen", upi_id: "asha@okbank", account_number_last4: null, ifsc: null }) && pushes.some((p) => p.id === C.id && p.title === "Refund account updated"));
+
+      // --- the seam: every refund path honours the choice
+      const o1 = await paidOnline(C);
+      const before = await wallet(C);
+      await cancel(C, o1);
+      let rows = await rowsOf(o1);
+      check("customer cancel of a paid UPI order with 'bank' chosen: a PENDING bank refund, nothing added to the wallet, order marked refunded", rows.length === 1 && rows[0].method === "bank" && rows[0].status === "pending" && rows[0].kind === "customer_cancel" && (await wallet(C)) === before && (await db("orders").where({ id: o1 }).first()).payment_status === "refunded");
+      const view = await call(C, "GET", `/orders/${o1}`);
+      const rf = view.body.order.refunds;
+      check("GET /orders/:id (customer) shows refunds[] with the contract's fields: destination 'UPI asha@okbank', pending, no reference yet", rf.length === 1 && Object.keys(rf[0]).sort().join() === "amount,created_at,destination,id,method,paid_at,reference,status" && rf[0].method === "bank" && rf[0].status === "pending" && rf[0].destination === "UPI asha@okbank" && rf[0].reference === null && rf[0].paid_at === null && typeof rf[0].amount === "number");
+
+      const o2 = await paidOnline(PLAIN);
+      const plainBefore = await wallet(PLAIN);
+      await cancel(PLAIN, o2);
+      const plainRf = (await call(PLAIN, "GET", `/orders/${o2}`)).body.order.refunds;
+      check("a customer who never chose anything gets Fengle credits as before ('credited', destination null)", (await wallet(PLAIN)) > plainBefore && plainRf[0].method === "credits" && plainRf[0].status === "credited" && plainRf[0].destination === null);
+
+      await devtools.addCredit("8000080001", 1000);
+      const o3 = await place(C, "wallet");
+      const credit3 = await wallet(C);
+      await cancel(C, o3);
+      check("an order paid with Fengle credits always returns to credits, even with 'bank' chosen", (await rowsOf(o3))[0].method === "credits" && (await wallet(C)) > credit3);
+
+      const o4 = await paidOnline(C, [d1, d2]);
+      pushes.length = 0;
+      await call(kTok, "POST", `/orders/${o4}/accept`, { unavailable_item_ids: [d2] });
+      await flush();
+      rows = await rowsOf(o4);
+      check("dropped items at accept: the part refund goes to the bank, and the push says so (not 'refunded to your wallet')", rows.length === 1 && rows[0].method === "bank" && rows[0].kind === "dropped_items" && Number(rows[0].amount) > 0 && pushes.some((p) => /will be sent to your bank \/ UPI account/.test(p.body || "")) && !pushes.some((p) => /refunded to your wallet/.test(p.body || "")));
+      const today = new Date(Date.now() + 330 * 60000).toISOString().slice(0, 10);
+      const report = await kitchenReports.salesReport(K, "day", today);
+      check("the kitchen sales report still counts a bank-routed dropped-item refund (it has no wallet note)", report.summary ? report.summary.refunded_value >= Number(rows[0].amount) : JSON.stringify(report).includes(`"refunded_value":${Number(rows[0].amount)}`));
+
+      const o5 = await paidOnline(C);
+      const adminCancel = await call(ops, "POST", `/admin/orders/${o5}/cancel`, { reason: "Kitchen closed early" });
+      rows = await rowsOf(o5);
+      check("admin cancel: bank refund with the admin's reason; admin order detail lists it", adminCancel.status === 200 && rows[0].method === "bank" && rows[0].kind === "admin_cancel" && /Kitchen closed early/.test(rows[0].reason) && (await call(sup, "GET", `/admin/orders/${o5}`)).body.refunds.length === 1);
+
+      const o6 = await paidOnline(C);
+      pushes.length = 0;
+      await call(kTok, "POST", `/orders/${o6}/reject`, {});
+      await flush();
+      check("no other kitchen after a reject: bank refund, message says it goes to the bank", (await rowsOf(o6))[0].kind === "no_kitchen" && (await rowsOf(o6))[0].method === "bank" && pushes.some((p) => /will be sent to your bank/.test(p.body || "")));
+
+      const o7 = await place(C, "upi");
+      await db("orders").where({ id: o7 }).update({ status: "cancelled", cancelled_at: new Date() });
+      await recordCapturedPayment((await db("orders").where({ id: o7 }).first()).razorpay_order_id, "pay_late_rf");
+      check("money arriving after a cancellation also follows the choice", (await rowsOf(o7))[0].method === "bank" && (await rowsOf(o7))[0].kind === "late_payment");
+
+      // --- the destination is a snapshot
+      await put({ method: "bank", account: bankAcc });
+      check("changing the account later does not redirect refunds already pending", (await call(C, "GET", `/orders/${o1}`)).body.order.refunds[0].destination === "UPI asha@okbank");
+
+      // --- admin list
+      const list = await call(sup, "GET", "/admin/refunds?status=pending&method=bank&limit=50");
+      const asSupport = list.body.refunds.find((x) => x.order_id === o1);
+      check("every admin role can list; filters work; totals of what is still to be paid", list.status === 200 && list.body.refunds.every((x) => x.status === "pending" && x.method === "bank") && list.body.total === 5 && list.body.pending.count === 5 && list.body.pending.amount > 0 && asSupport.customer_phone === "8000080001" && asSupport.can_move_to_credits === true && asSupport.can_move_to_bank === false);
+      check("search by order number; a bad filter -> 400", (await call(ops, "GET", `/admin/refunds?q=${o5}`)).body.refunds.every((x) => x.order_id === o5 || String(x.customer_phone).includes(String(o5))) && (await call(ops, "GET", "/admin/refunds?status=nope")).status === 400);
+
+      // --- mark paid
+      const target = asSupport.id;
+      check("support cannot mark paid or move (403 forbidden_role); a reference is required", (await call(sup, "POST", `/admin/refunds/${target}/mark-paid`, { reference: "UTR123456" })).body.code === "forbidden_role" && (await call(sup, "POST", `/admin/refunds/${target}/move-to-credits`, {})).body.code === "forbidden_role" && (await call(ops, "POST", `/admin/refunds/${target}/mark-paid`, {})).body.code === "reference_required" && (await call(ops, "POST", "/admin/refunds/999999/mark-paid", { reference: "UTR1" })).status === 404);
+      pushes.length = 0;
+      const paid = await call(ops, "POST", `/admin/refunds/${target}/mark-paid`, { reference: "UTR998877" });
+      await flush();
+      const after = (await call(C, "GET", `/orders/${o1}`)).body.order.refunds[0];
+      check("mark paid: status paid with reference and time, shown to the customer, who is pushed", paid.status === 200 && paid.body.refund.status === "paid" && paid.body.refund.paid_by_name === "Refund Ops" && after.status === "paid" && after.reference === "UTR998877" && after.paid_at !== null && pushes.some((p) => p.id === C.id && p.title === "Refund sent" && p.body.includes("UTR998877")));
+      check("a second mark-paid, or moving a paid one -> 409", (await call(ops, "POST", `/admin/refunds/${target}/mark-paid`, { reference: "UTR1111" })).body.code === "not_pending" && (await call(ops, "POST", `/admin/refunds/${target}/move-to-credits`, {})).status === 409 && (await call(ops, "POST", `/admin/refunds/${target}/move-to-bank`, {})).status === 409);
+
+      // --- move pending bank -> credits, and back
+      const moving = (await rowsOf(o5))[0];
+      const w0 = await wallet(C);
+      const toCredits = await call(ops, "POST", `/admin/refunds/${moving.id}/move-to-credits`, {});
+      check("pending bank -> credits: wallet credited once, status credited, account copy cleared", toCredits.status === 200 && toCredits.body.refund.method === "credits" && toCredits.body.refund.status === "credited" && toCredits.body.refund.account === null && Math.abs((await wallet(C)) - w0 - Number(moving.amount)) < 0.01 && (await call(ops, "POST", `/admin/refunds/${moving.id}/move-to-credits`, {})).status === 409);
+      const w1 = await wallet(C);
+      const back = await call(boss, "POST", `/admin/refunds/${moving.id}/move-to-bank`, {});
+      check("credits -> bank: taken out of the wallet again, pending, to the account saved NOW", back.status === 200 && back.body.refund.method === "bank" && back.body.refund.status === "pending" && back.body.refund.destination === "bank account ending 9012" && Math.abs(w1 - (await wallet(C)) - Number(moving.amount)) < 0.01);
+      const asOps = (await call(ops, "GET", "/admin/refunds?status=pending")).body.refunds.find((x) => x.id === moving.id);
+      const asSup = (await call(sup, "GET", "/admin/refunds?status=pending")).body.refunds.find((x) => x.id === moving.id);
+      check("full account number only for super_admin / ops; support sees the last 4", asOps.account.account_number === "123456789012" && asSup.account.account_number === undefined && asSup.account.account_number_last4 === "9012" && !(await call(sup, "GET", "/admin/refunds")).text.includes("123456789012"));
+      const walletOrder = (await rowsOf(o3))[0];
+      check("a Fengle-credits order can never be moved to a bank (409 not_eligible)", (await call(ops, "POST", `/admin/refunds/${walletOrder.id}/move-to-bank`, {})).body.code === "not_eligible");
+      const plainRow = (await rowsOf(o2))[0];
+      check("no saved account -> 409 account_required", (await call(ops, "POST", `/admin/refunds/${plainRow.id}/move-to-bank`, {})).body.code === "account_required");
+      await put({ method: "credits", account: upi }, PLAIN);
+      await db("users").where({ id: PLAIN.id }).update({ wallet_balance: 5 });
+      check("credits already spent -> 409 insufficient_wallet, nothing changes", (await call(ops, "POST", `/admin/refunds/${plainRow.id}/move-to-bank`, {})).body.code === "insufficient_wallet" && (await wallet(PLAIN)) === 5 && (await rowsOf(o2))[0].method === "credits");
+
+      // --- removal
+      r = await call(C, "DELETE", "/profile/refund-settings/account");
+      check("DELETE removes the saved account and returns to credits; pending refunds keep their own copy", r.status === 200 && JSON.stringify(r.body) === JSON.stringify({ method: "credits", account: null }) && (await db("order_refunds").where({ id: moving.id }).first()).account_number_enc !== null);
+      const o8 = await paidOnline(C);
+      await cancel(C, o8);
+      check("afterwards refunds go to credits", (await rowsOf(o8))[0].method === "credits");
+      const [gone] = await db("users").insert({ name: "Leaving Customer", phone: "8000080009", wallet_balance: 0 });
+      await put({ method: "bank", account: upi }, { token: signToken({ id: gone, type: "customer" }) });
+      await db("users").where({ id: gone }).delete();
+      check("deleting a customer's account removes their saved refund account", !(await db("customer_refund_settings").where({ customer_id: gone }).first()));
+    } finally {
+      push.sendToOwner = realSend;
+      if (savedKey === undefined) delete process.env.BANK_DATA_KEY; else process.env.BANK_DATA_KEY = savedKey;
       for (const r of otherRiders) await db("riders").where({ id: r.id }).update({ status: r.status });
       await new Promise((resolve) => server.close(resolve));
     }

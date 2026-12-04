@@ -6,6 +6,7 @@ const shipping = require("../services/shippingRules.service");
 const restaurantPayable = require("../services/restaurantPayable.service");
 const adminWebPush = require("../services/adminWebPush.service");
 const liveTracking = require("../services/liveTracking.service");
+const refunds = require("../services/refunds.service");
 const { stripInternalOrderFields, stripInternalLineFields } = require("../utils/orderPrivacy");
 const db = require("../config/db");
 const routing = require("../services/routing.service");
@@ -477,10 +478,12 @@ async function confirmPayment(req, res) {
   // longer buy an order, so it goes back as Fengle credits — the same late-capture path the webhook uses.
   if (order.status === "cancelled") {
     await recordCapturedPayment(order.razorpay_order_id, razorpay_payment_id);
+    const back = await refunds.latestFor(order.id);
+    const toBank = Boolean(back && back.method === "bank");
     return res.status(409).json({
       code: "order_expired",
       payment_status: "refunded",
-      error: `This order had already been cancelled, so your payment of ₹${Number(order.grand_total).toFixed(2)} has been returned to your Fengle credits.`,
+      error: `This order had already been cancelled, so your payment of ₹${Number(order.grand_total).toFixed(2)} ${toBank ? "will be sent back to your bank / UPI account." : "has been returned to your Fengle credits."}`,
     });
   }
 
@@ -561,7 +564,7 @@ async function acceptOrder(req, res) {
     }
 
     if (refundAmount > 0 && order.payment_status === "paid") {
-      await wallet.recordCustomerRefund(order.customer_id, order.id, refundAmount, wallet.DROPPED_ITEMS_REFUND_NOTE, trx);
+      await refunds.recordRefund(order, refundAmount, "dropped_items", trx);
     }
   });
 
@@ -683,7 +686,7 @@ async function rejectOrder(req, res) {
     await trx("orders").where({ id }).update({ status: "cancelled", cancelled_at: new Date() });
     await markKitchenAcknowledged(id, "reject", trx);
     if (order.payment_status === "paid") {
-      await wallet.recordCustomerRefund(order.customer_id, order.id, Number(order.grand_total), "No restaurant available to fulfil order", trx);
+      await refunds.recordRefund(order, Number(order.grand_total), "no_kitchen", trx);
       await trx("orders").where({ id }).update({ payment_status: "refunded" });
     }
     await trx("coupon_redemptions").where({ order_id: id }).delete();
@@ -726,7 +729,7 @@ async function cancelOrder(req, res) {
     if (unpaidOnline) q.where({ status: "placed" }).whereIn("payment_status", ["pending", "failed"]); // a payment landing right now wins
     if (!(await q.update(fields))) return false;
     if (order.payment_status === "paid") {
-      await wallet.recordCustomerRefund(order.customer_id, order.id, Number(order.grand_total), "Customer cancellation", trx);
+      await refunds.recordRefund(order, Number(order.grand_total), "customer_cancel", trx);
       await trx("orders").where({ id }).update({ payment_status: "refunded" });
     }
     // A cancelled order never actually delivered its discount — voiding the
@@ -970,7 +973,7 @@ async function getOrder(req, res) {
         ...(estimatedRiderPayout !== undefined ? { estimated_rider_payout: estimatedRiderPayout } : {}),
         categories,
         category_name: categories.map((c) => c.name).join(" + "),
-        ...(type === "customer" ? { offer_savings: offerSavingsOf(items) } : {}),
+        ...(type === "customer" ? { offer_savings: offerSavingsOf(items), refunds: await refunds.forOrder(order.id) } : {}),
         cancelled: order.status === "cancelled",
         riderRating: order.rider_rating,
         riderRatingComment: order.rider_rating_comment,

@@ -1,6 +1,6 @@
 const db = require("../config/db");
 const payment = require("../services/payment.service");
-const wallet = require("../services/wallet.service");
+const refunds = require("../services/refunds.service");
 const { notifyLater } = require("../services/push.service");
 const orderPush = require("../services/orderNotifications.service");
 const adminWebPush = require("../services/adminWebPush.service");
@@ -30,13 +30,7 @@ async function recordCapturedPayment(razorpayOrderId, razorpayPaymentId) {
         .whereIn("payment_status", UNPAID)
         .update({ payment_status: "refunded", razorpay_payment_id: razorpayPaymentId });
       if (!changed) return "already_settled";
-      await wallet.recordCustomerRefund(
-        order.customer_id,
-        order.id,
-        Number(order.grand_total),
-        "Payment received after the order was cancelled",
-        trx
-      );
+      await refunds.recordRefund(order, Number(order.grand_total), "late_payment", trx);
       return "refunded_cancelled_order";
     });
   }

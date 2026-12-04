@@ -7,6 +7,7 @@ const db = require("../config/db");
 const push = require("./push.service");
 const riderPay = require("./riderPay.service");
 const routeDistance = require("./routeDistance.service");
+const refunds = require("./refunds.service");
 const sendToOwner = (...args) => push.sendToOwner(...args); // looked up per call so a test can spy on the push
 
 const rupees = (amount) => `₹${Number(amount).toFixed(2).replace(/\.00$/, "")}`;
@@ -34,7 +35,7 @@ async function orderAccepted(orderId, refundAmount = 0) {
   const order = await load(orderId);
   const label = await categoryLabel(orderId);
   let body = `Your ${label || "food"} order is being prepared.`;
-  if (refundAmount > 0) body += ` Some items were unavailable, so ${rupees(refundAmount)} was refunded to your wallet.`;
+  if (refundAmount > 0) body += ` Some items were unavailable, so ${rupees(refundAmount)} ${await refunds.whereItWent(orderId)}.`;
   await toCustomer(order, "Order confirmed", body);
 }
 
@@ -57,7 +58,11 @@ async function orderDelivered(orderId) {
 /** Cancelled by the platform (no kitchen could take it), not by the customer. */
 async function orderCancelledBySystem(orderId) {
   const order = await load(orderId);
-  const refund = order.payment_status === "refunded" ? ` ${rupees(order.grand_total)} has been refunded to your wallet.` : "";
+  let refund = "";
+  if (order.payment_status === "refunded") {
+    const latest = await refunds.latestFor(orderId);
+    refund = latest && latest.method === "bank" ? ` ${rupees(order.grand_total)} will be sent to your bank / UPI account.` : ` ${rupees(order.grand_total)} has been refunded to your wallet.`;
+  }
   await toCustomer(order, "Order cancelled", `Sorry, no kitchen nearby could take your order right now.${refund}`);
 }
 

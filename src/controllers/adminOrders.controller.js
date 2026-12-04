@@ -2,7 +2,7 @@ const db = require("../config/db");
 const { presentLinePortion } = require("../utils/portion");
 const riderPay = require("../services/riderPay.service");
 const { stripInternalLineFields } = require("../utils/orderPrivacy");
-const wallet = require("../services/wallet.service");
+const refunds = require("../services/refunds.service");
 const { paginationParams } = require("../utils/pagination");
 const { scrubDeliveryOtp, completeDelivery, codAmountError } = require("./order.controller");
 const { partnerMeetsDocuments } = require("../services/partnerDocuments.service");
@@ -141,7 +141,7 @@ async function getOrder(req, res) {
   const visibleItems = isSupport ? items.map(stripInternalLineFields) : items.map((l) => ({ ...l, vendor_cost: l.vendor_cost == null ? null : Number(l.vendor_cost) }));
   if (isSupport) { delete safeOrder.restaurant_payable; delete safeOrder.payable_estimated; }
 
-  res.json({ order: safeOrder, customer, restaurant, rider, items: visibleItems, wallet_ledger: walletLedger, delivered_override: await deliveredOverride(id) });
+  res.json({ order: safeOrder, customer, restaurant, rider, items: visibleItems, wallet_ledger: walletLedger, delivered_override: await deliveredOverride(id), refunds: await refunds.forOrder(id) });
 }
 
 /**
@@ -203,7 +203,7 @@ async function cancelOrder(req, res) {
       cancelled_by: "admin",
     });
     if (order.payment_status === "paid") {
-      await wallet.recordCustomerRefund(order.customer_id, order.id, Number(order.grand_total), reason ? `Admin cancellation: ${reason}` : "Admin cancellation", trx);
+      await refunds.recordRefund(order, Number(order.grand_total), "admin_cancel", trx, reason ? `Admin cancellation: ${reason}` : "Admin cancellation");
       await trx("orders").where({ id }).update({ payment_status: "refunded" });
     }
     await trx("coupon_redemptions").where({ order_id: id }).delete();

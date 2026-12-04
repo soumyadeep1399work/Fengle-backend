@@ -18,6 +18,7 @@ const adminNotifications = require("../controllers/adminNotifications.controller
 const adminShipping = require("../controllers/adminShipping.controller");
 const adminRestSettlement = require("../controllers/adminRestaurantSettlement.controller");
 const adminPush = require("../controllers/adminPush.controller");
+const adminRefunds = require("../controllers/adminRefunds.controller");
 const partnerDocuments = require("../controllers/partnerDocuments.controller");
 const adminHealth = require("../controllers/adminHealth.controller");
 
@@ -74,6 +75,12 @@ router.get("/support-tickets", everyRole, adminSupport.listTickets);
 router.get("/support-tickets/summary", everyRole, adminSupport.summary); // before /:id
 router.get("/support-tickets/:id", everyRole, adminSupport.getTicket);
 router.patch("/support-tickets/:id", everyRole, adminSupport.updateTicket);
+
+// Customer refunds: every role reads; paying and moving them is super_admin + ops (full account numbers only to those).
+router.get("/refunds", everyRole, adminRefunds.listRefunds);
+router.post("/refunds/:id/mark-paid", staff, adminRefunds.markPaid);
+router.post("/refunds/:id/move-to-credits", staff, adminRefunds.moveToCredits);
+router.post("/refunds/:id/move-to-bank", staff, adminRefunds.moveToBank);
 
 // Browser Web Push for support alerts (service worker): every role manages its OWN browsers' subscriptions.
 router.get("/push/public-key", everyRole, adminPush.getPublicKey);

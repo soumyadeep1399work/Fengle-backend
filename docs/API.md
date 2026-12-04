@@ -846,7 +846,7 @@ Client rule (2026-11-16): an ADMIN first LISTS which dishes a kitchen may sell (
 
 ## Live delivery tracking (Phase 2)
 
-The customer sees their rider's EXACT position from the moment the kitchen accepts until delivery (owner's decision, 2026-11-30; a waiting rider therefore shows roughly where the kitchen is). Still never returned to a customer: the kitchen's name, address or coordinates, and no route line or distance to the kitchen. Everything here is additive: `GET /orders/:id/status` and the one-time `eta_minutes` are unchanged for installed apps.
+The customer sees their rider's EXACT position FROM PICKUP until delivery (owner's decision 2026-12-04, replacing "from acceptance"). Before pickup (phases `placed`, `finding_rider`, `to_pickup`, `at_pickup`) `rider.location`, `distance_km` and `route` are null (the app shows an animation, so a waiting rider never reveals the kitchen); `rider.name`/`phone`, `phase`, `eta_minutes` and `delayed` are still given. Never returned: the kitchen's name, address or coordinates. Everything here is additive: `GET /orders/:id/status` and the one-time `eta_minutes` are unchanged for installed apps.
 
 ### GET /orders/:id/tracking  (customer, own order; 401 / 403 / 404)
 
@@ -861,7 +861,7 @@ The customer sees their rider's EXACT position from the moment the kitchen accep
 - **phase**: `placed`; accepted without a rider = `finding_rider`; accepted with a rider = `to_pickup`; `at_pickup` once the rider pressed Reached Restaurant or is within 100 m of the kitchen; picked_up / on_the_way = `to_customer`; `arrived` once Reached Customer; delivered / cancelled = `ended` (rider, route, distance_km, eta_minutes null).
 - **rider** only while accepted / picked_up / on_the_way and only the rider assigned to this order. **location** is null when: the rider has not pinged since this feature, the position is older than 10 minutes, or the rider is carrying a DIFFERENT order first (admin reassign can give one rider two active orders: an order not yet picked up while another is carried, or the later-picked-up of two carried ones, shows name and phone but no position, distance or route, and its phase does not use the position).
 - **route**: only after pickup, rider -> customer. Null with no Routes key or no successful fetch yet.
-- **distance_km** (2 dp): after pickup the remaining road distance along the route (straight line rider -> destination when there is no route); before pickup the straight line rider -> destination; null without a position (including placed / finding_rider).
+- **distance_km** (2 dp): only after pickup: the remaining road distance along the route (straight line rider -> destination when there is no route); null before pickup or without a position.
 - **eta_minutes** (min 1): before pickup `max(prep left, rider -> kitchen travel) + kitchen -> drop route duration` (prep = the middle of the slowest category's min-max, counted from Start preparing or acceptance, 0 once Marked ready; a placed order shows the full prep); after pickup the remaining share of the route duration (straight-line estimate without a route; the one-time pickup ETA counted down without a position); 1 once arrived; null when ended.
 - **delayed**: the predicted arrival is more than 5 minutes after the first estimate this order was given (stored at the first tracking read once accepted). False while placed and once arrived.
 - **Google cost**: never a call per poll. The route is fetched at the first poll after pickup, refetched only if the rider is more than 100 m off it or it is 3 minutes old, at least 30 s apart, at most 20 times per order. Table `order_tracking`.
@@ -873,3 +873,31 @@ The customer sees their rider's EXACT position from the moment the kitchen accep
 ### Rate limit and logging
 
 The tracking poll and the location ping have their own per-IP bucket (`RATE_LIMIT_LIVE_PER_MIN`, default 6000) and do not count against the general 1200/min one. Their successful requests are not written to the access log.
+
+## Customer refunds: Fengle credits or bank / UPI
+
+Every order refund (customer cancel, admin cancel, no kitchen after a reject, items dropped at accept, money captured after a cancellation) goes through `refunds.recordRefund`. Default: Fengle credits, exactly as before. It becomes a **pending bank refund** only when the customer chose `bank`, has a saved account AND the order was paid online (`upi`/`card`/`netbanking`). Orders paid with Fengle credits always return to credits. Bank transfers are made by hand by an admin and then marked paid. Table `order_refunds` (past wallet refunds were copied into it); finance `refunded` and the kitchen sales report read it. The account number is encrypted (`BANK_DATA_KEY`, as the rider/kitchen accounts).
+
+### Customer (customer token)
+
+| Method | Path | Notes |
+|---|---|---|
+| GET | `/profile/refund-settings` | `{ method: "credits"|"bank", account: null | { type: "upi"|"bank", account_holder_name, upi_id, account_number_last4, ifsc } }` (unused fields null). `no-store`. |
+| PUT | `/profile/refund-settings` | `{ method, account? }`; `account` = `{ type: "upi", account_holder_name, upi_id }` or `{ type: "bank", account_holder_name, account_number, ifsc }`; omitted keeps the saved one. `bank` with no saved or sent account: 400 `account_required`. Invalid fields 400; 503 `bank_details_unavailable` without `BANK_DATA_KEY`. Same response as GET. Changing an existing account pushes the customer. |
+| DELETE | `/profile/refund-settings/account` | Removes it; method `credits`. Same response. |
+| GET | `/orders/:id` | Adds `refunds: [{ id, amount, method, status: "credited"|"pending"|"paid", destination: "UPI name@bank" | "bank account ending 1234" | null, reference, paid_at, created_at }]`. |
+
+A bank refund keeps a copy of the account as it was when the refund was made: changing or removing the account later does not redirect it (to redirect: move it to credits, then to the bank again). The saved account is deleted with the customer row (account deletion is a manual process).
+
+### Admin
+
+Read: every role. Changes: super_admin + ops (support 403 `forbidden_role`). Full account number only to super_admin / ops.
+
+| Method | Path | Notes |
+|---|---|---|
+| GET | `/admin/refunds?status=&method=&q=&from=&to=&page=&limit=` | `{ refunds: [...], total, page, limit, pending: { count, amount } }` (`pending` = all bank refunds still to be paid). `q` = customer name / phone / reference / order number. Refund: `{ id, order_id, customer_id, customer_name, customer_phone, amount, method, status, kind: dropped_items|customer_cancel|admin_cancel|no_kitchen|late_payment|other, reason, payment_method, destination, account: null | { type, account_holder_name, upi_id, account_number_last4, ifsc, account_number? }, reference, paid_at, paid_by_name, created_at, can_move_to_credits, can_move_to_bank }`. |
+| POST | `/admin/refunds/:id/mark-paid` | `{ reference }` (3-100 chars, 400 `reference_required`). Pending bank only (409 `not_pending`). Pushes the customer. -> `{ refund }`. |
+| POST | `/admin/refunds/:id/move-to-credits` | Pending bank only (409 `not_pending`): credits the wallet, pushes the customer. -> `{ refund }`. |
+| POST | `/admin/refunds/:id/move-to-bank` | Credited only (409 `not_credited`), money paid online (409 `not_eligible`), saved account (409 `account_required`), wallet still holds the amount (409 `insufficient_wallet`): takes it out of the wallet, becomes pending bank with the account saved now. -> `{ refund }`. |
+
+`GET /admin/orders/:id` also returns `refunds` (customer shape).

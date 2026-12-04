@@ -28,7 +28,7 @@ function gatewayFeePercent() {
  *     gateway_charge   = RAZORPAY_FEE_PERCENT % of grand_total, only for upi/card/netbanking
  *     net_contribution = fengle_revenue - rider_payout - coupon_discount - gateway_charge
  *   informational (never deducted again): offer_discount = sum((list_price - unit_price) x quantity) over confirmed lines;
- *   refunded = customer wallet credits for the order (delivered totals are already net of dropped items,
+ *   refunded = the order's refunds, Fengle credits or bank (delivered totals are already net of dropped items,
  *   and a cancelled order was never counted as a sale).
  */
 async function buildOrderEconomics({ from, to }) {
@@ -48,9 +48,8 @@ async function buildOrderEconomics({ from, to }) {
   const refunded = {};
   const offers = {};
   for (const part of chunk(ids, 1000)) {
-    const refunds = await db("wallet_ledger").where({ owner_type: "customer", reason: "order_refund" }).whereIn("related_order_id", part)
-      .select("related_order_id").sum({ s: "amount" }).groupBy("related_order_id");
-    for (const r of refunds) refunded[r.related_order_id] = Number(r.s);
+    const refunds = await db("order_refunds").whereIn("order_id", part).select("order_id").sum({ s: "amount" }).groupBy("order_id");
+    for (const r of refunds) refunded[r.order_id] = Number(r.s);
     const lines = await db("order_items").whereIn("order_id", part).andWhere("status", "confirmed").whereNotNull("list_price")
       .select("order_id").select(db.raw("SUM((list_price - unit_price) * quantity) as s")).groupBy("order_id");
     for (const r of lines) offers[r.order_id] = Number(r.s);
