@@ -76,11 +76,8 @@ router.get("/support-tickets/summary", everyRole, adminSupport.summary); // befo
 router.get("/support-tickets/:id", everyRole, adminSupport.getTicket);
 router.patch("/support-tickets/:id", everyRole, adminSupport.updateTicket);
 
-// Customer refunds: every role reads; paying and moving them is super_admin + ops (full account numbers only to those).
+// Customer refunds (always Fengle credits): a read-only list for every role.
 router.get("/refunds", everyRole, adminRefunds.listRefunds);
-router.post("/refunds/:id/mark-paid", staff, adminRefunds.markPaid);
-router.post("/refunds/:id/move-to-credits", staff, adminRefunds.moveToCredits);
-router.post("/refunds/:id/move-to-bank", staff, adminRefunds.moveToBank);
 
 // Browser Web Push for support alerts (service worker): every role manages its OWN browsers' subscriptions.
 router.get("/push/public-key", everyRole, adminPush.getPublicKey);

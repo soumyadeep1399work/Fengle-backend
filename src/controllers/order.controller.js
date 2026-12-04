@@ -478,12 +478,10 @@ async function confirmPayment(req, res) {
   // longer buy an order, so it goes back as Fengle credits — the same late-capture path the webhook uses.
   if (order.status === "cancelled") {
     await recordCapturedPayment(order.razorpay_order_id, razorpay_payment_id);
-    const back = await refunds.latestFor(order.id);
-    const toBank = Boolean(back && back.method === "bank");
     return res.status(409).json({
       code: "order_expired",
       payment_status: "refunded",
-      error: `This order had already been cancelled, so your payment of ₹${Number(order.grand_total).toFixed(2)} ${toBank ? "will be sent back to your bank / UPI account." : "has been returned to your Fengle credits."}`,
+      error: `This order had already been cancelled, so your payment of ₹${Number(order.grand_total).toFixed(2)} has been returned to your Fengle credits.`,
     });
   }
 

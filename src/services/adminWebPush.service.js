@@ -206,31 +206,7 @@ function notifyNewOrder(orderId) {
   });
 }
 
-/**
- * A bank / UPI refund is waiting to be paid by hand: tell the admins once, when the row becomes (method bank, status pending) - a new bank
- * refund, or a credited one moved to the bank. Call it only AFTER the transaction has committed. The payload never carries the account
- * number, the UPI id or the phone. TTL 24 h (still actionable), normal urgency.
- */
-function notifyPendingRefund(refundId) {
-  if (!configured()) return;
-  push.notifyLater(async () => {
-    const r = await db("order_refunds").where({ id: refundId }).first("id", "order_id", "customer_id", "amount", "method", "status", "account_type", "account_number_last4");
-    if (!r || r.method !== "bank" || r.status !== "pending") return;
-    const customer = await db("users").where({ id: r.customer_id }).first("name");
-    // A name that is only a phone number must not put the phone in the alert.
-    const name = customer && customer.name && !/\d{6,}/.test(customer.name) ? customer.name.slice(0, 40) : "Customer";
-    const destination = r.account_type === "upi" ? "UPI" : `Bank account ending ${r.account_number_last4}`;
-    await sendToAllAdmins({
-      title: `Refund to pay · ${rupees(r.amount)}`,
-      body: `Order #${r.order_id} · ${name} · ${destination}`,
-      url: "/refunds",
-      tag: `refund-${r.id}`,
-    }, { ttl: TTL_SECONDS, urgency: "normal" });
-  });
-}
-
 module.exports = {
-  notifyPendingRefund,
   notifyNewOrder, ORDER_TTL_SECONDS,
   sender, configured, publicKey, endpointAllowed, validateSubscription, subscribe, unsubscribe, countFor, deliver, sendToAllAdmins, sendToAdmin, preview,
   notifyNewCustomerTicket, notifyNewPartnerTicket, notifyPartnerReply, TTL_SECONDS, PREVIEW_CHARS,

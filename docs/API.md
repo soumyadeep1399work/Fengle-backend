@@ -876,30 +876,13 @@ The customer sees their rider's EXACT position FROM PICKUP until delivery (owner
 
 The tracking poll and the location ping have their own per-IP bucket (`RATE_LIMIT_LIVE_PER_MIN`, default 6000) and do not count against the general 1200/min one. Their successful requests are not written to the access log.
 
-## Customer refunds: Fengle credits or bank / UPI
+## Customer refunds: Fengle credits
 
-Every order refund (customer cancel, admin cancel, no kitchen after a reject, items dropped at accept, money captured after a cancellation) goes through `refunds.recordRefund`. Default: Fengle credits, exactly as before. It becomes a **pending bank refund** only when the customer chose `bank`, has a saved account AND the order was paid online (`upi`/`card`/`netbanking`). Orders paid with Fengle credits always return to credits. Bank transfers are made by hand by an admin and then marked paid. Table `order_refunds` (past wallet refunds were copied into it); finance `refunded` and the kitchen sales report read it. The account number is encrypted (`BANK_DATA_KEY`, as the rider/kitchen accounts).
-
-### Customer (customer token)
+Every order refund (customer cancel, admin cancel, no kitchen after a reject, items dropped at accept, money captured after a cancellation) goes through `refunds.recordRefund` and is added to the customer's Fengle credits. Customers' bank / UPI details are never asked for or stored (owner's decision 2026-12-04; the short-lived `/profile/refund-settings` endpoints and the admin pay / move actions were removed). Table `order_refunds`; finance `refunded` and the kitchen sales report read it.
 
 | Method | Path | Notes |
 |---|---|---|
-| GET | `/profile/refund-settings` | `{ method: "credits"|"bank", account: null | { type: "upi"|"bank", account_holder_name, upi_id, account_number_last4, ifsc } }` (unused fields null). `no-store`. |
-| PUT | `/profile/refund-settings` | `{ method, account? }`; `account` = `{ type: "upi", account_holder_name, upi_id }` or `{ type: "bank", account_holder_name, account_number, ifsc }`; omitted keeps the saved one. `bank` with no saved or sent account: 400 `account_required`. Invalid fields 400; 503 `bank_details_unavailable` without `BANK_DATA_KEY`. Same response as GET. Changing an existing account pushes the customer. |
-| DELETE | `/profile/refund-settings/account` | Removes it; method `credits`. Same response. |
-| GET | `/orders/:id` | Adds `refunds: [{ id, amount, method, status: "credited"|"pending"|"paid", destination: "UPI name@bank" | "bank account ending 1234" | null, reference, paid_at, created_at }]`. |
-
-A bank refund keeps a copy of the account as it was when the refund was made: changing or removing the account later does not redirect it (to redirect: move it to credits, then to the bank again). The saved account is deleted with the customer row (account deletion is a manual process).
-
-### Admin
-
-Read: every role. Changes: super_admin + ops (support 403 `forbidden_role`). Full account number only to super_admin / ops.
-
-| Method | Path | Notes |
-|---|---|---|
-| GET | `/admin/refunds?status=&method=&q=&from=&to=&page=&limit=` | `{ refunds: [...], total, page, limit, pending: { count, amount } }` (`pending` = all bank refunds still to be paid). `q` = customer name / phone / reference / order number. Refund: `{ id, order_id, customer_id, customer_name, customer_phone, amount, method, status, kind: dropped_items|customer_cancel|admin_cancel|no_kitchen|late_payment|other, reason, payment_method, destination, account: null | { type, account_holder_name, upi_id, account_number_last4, ifsc, account_number? }, reference, paid_at, paid_by_name, created_at, can_move_to_credits, can_move_to_bank }`. |
-| POST | `/admin/refunds/:id/mark-paid` | `{ reference }` (3-100 chars, 400 `reference_required`). Pending bank only (409 `not_pending`). Pushes the customer. -> `{ refund }`. |
-| POST | `/admin/refunds/:id/move-to-credits` | Pending bank only (409 `not_pending`): credits the wallet, pushes the customer. -> `{ refund }`. |
-| POST | `/admin/refunds/:id/move-to-bank` | Credited only (409 `not_credited`), money paid online (409 `not_eligible`), saved account (409 `account_required`), wallet still holds the amount (409 `insufficient_wallet`): takes it out of the wallet, becomes pending bank with the account saved now. -> `{ refund }`. |
+| GET | `/orders/:id` | (customer) `refunds: [{ id, amount, method: "credits", status: "credited", destination: null, reference: null, paid_at: null, created_at }]`. |
+| GET | `/admin/refunds?status=&method=&q=&from=&to=&page=&limit=` | Read-only, every admin role. `{ refunds: [...], total, page, limit, pending: { count: 0, amount: 0 } }`. `q` = customer name / phone / reference / order number. Refund: `{ id, order_id, customer_id, customer_name, customer_phone, amount, method, status, kind: dropped_items\|customer_cancel\|admin_cancel\|no_kitchen\|late_payment\|other, reason, payment_method, destination: null, account: null, reference, paid_at, paid_by_name: null, created_at, can_move_to_credits: false, can_move_to_bank: false }`. |
 
 `GET /admin/orders/:id` also returns `refunds` (customer shape).

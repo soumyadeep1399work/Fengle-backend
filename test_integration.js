@@ -1540,9 +1540,6 @@ async function main() {
         ["POST", "/admin/orders/999999/mark-delivered", {}, STAFF],
         ["PATCH", "/admin/restaurants/999999/menu/999999", {}, STAFF],
         ["GET", "/admin/refunds", null, ALL],
-        ["POST", "/admin/refunds/999999/mark-paid", {}, STAFF],
-        ["POST", "/admin/refunds/999999/move-to-credits", {}, STAFF],
-        ["POST", "/admin/refunds/999999/move-to-bank", {}, STAFF],
         ["GET", "/admin/restaurants/999999/menu", null, ALL],
         ["GET", "/admin/push/public-key", null, ALL],
         ["GET", "/admin/push/subscriptions/me", null, ALL],
@@ -7117,7 +7114,7 @@ async function main() {
     }
   }
 
-  console.log("\n--- Test 80: Customer refund choice (Fengle credits or bank / UPI), one seam for every refund, admin pay / move ---");
+  console.log("\n--- Test 80: Customer refunds always go to Fengle credits (one seam), no customer payout details accepted ---");
   {
     const http = require("http");
     const bcrypt = require("bcrypt");
@@ -7135,7 +7132,6 @@ async function main() {
       let json = null; try { json = JSON.parse(text); } catch { /* none */ }
       return { status: r.status, body: json, text };
     };
-    const savedKey = process.env.BANK_DATA_KEY;
     const realSend = push.sendToOwner;
     const pushes = [];
     push.sendToOwner = async (type, id, msg) => { pushes.push({ type, id, ...msg }); };
@@ -7158,7 +7154,7 @@ async function main() {
       };
       const ops = await mkAdmin("Refund Ops", "ops"), sup = await mkAdmin("Refund Support", "support"), boss = await mkAdmin("Refund Boss", "super_admin");
       const mkCust = async (phone) => { const [id] = await db("users").insert({ name: `Refund Customer ${phone}`, phone, wallet_balance: 0 }); return { id, token: signToken({ id, type: "customer" }) }; };
-      const C = await mkCust("8000080001"), PLAIN = await mkCust("8000080002");
+      const C = await mkCust("8000080001");
       const wallet = async (c) => Number((await db("users").where({ id: c.id }).first()).wallet_balance);
       const place = async (c, method, dishes = [d1]) => {
         const r = fakeRes();
@@ -7172,218 +7168,97 @@ async function main() {
         return id;
       };
       const rowsOf = (orderId) => db("order_refunds").where({ order_id: orderId });
-      const settings = (c = C) => call(c, "GET", "/profile/refund-settings");
-      const put = (body, c = C) => call(c, "PUT", "/profile/refund-settings", body);
-      const upi = { type: "upi", account_holder_name: "Asha Sen", upi_id: "asha@okbank" };
-      const bankAcc = { type: "bank", account_holder_name: "Asha Sen", account_number: "123456789012", ifsc: "hdfc0001234" };
-
       // The suite runs with a 1 s cancel window and stored times are whole seconds: move the order's clock forward so a slow run can't miss it.
       const cancel = async (c, id) => { await db("orders").where({ id }).update({ created_at: new Date(Date.now() + 2000) }); return call(c, "POST", `/orders/${id}/cancel`, {}); };
-      // --- settings
-      process.env.BANK_DATA_KEY = "b".repeat(64);
-      let r = await settings();
-      check("default: { method: 'credits', account: null }; 401 without a token, 403 for other roles", r.status === 200 && JSON.stringify(r.body) === JSON.stringify({ method: "credits", account: null }) && (await call(null, "GET", "/profile/refund-settings")).status === 401 && (await call(ops, "GET", "/profile/refund-settings")).status === 403);
-      check("method 'bank' with no account saved or sent -> 400 account_required; a bad method -> 400", (await put({ method: "bank" })).body.code === "account_required" && (await put({ method: "cash" })).status === 400);
-      check("bad UPI / account number / IFSC / holder / type -> 400", (await put({ method: "bank", account: { ...upi, upi_id: "nope" } })).status === 400 && (await put({ method: "bank", account: { ...bankAcc, account_number: "12" } })).status === 400 && (await put({ method: "bank", account: { ...bankAcc, ifsc: "X" } })).status === 400 && (await put({ method: "bank", account: { ...upi, account_holder_name: "a" } })).status === 400 && (await put({ method: "bank", account: { type: "cheque" } })).status === 400);
-      delete process.env.BANK_DATA_KEY;
-      check("without BANK_DATA_KEY an account cannot be saved (503) and nothing is written", (await put({ method: "bank", account: bankAcc })).status === 503 && !(await db("customer_refund_settings").where({ customer_id: C.id }).first()));
-      process.env.BANK_DATA_KEY = "b".repeat(64);
-      r = await put({ method: "bank", account: bankAcc });
-      const row = await db("customer_refund_settings").where({ customer_id: C.id }).first();
-      check("bank account saved: only the last 4 digits come back; the number is encrypted in the database", r.status === 200 && r.body.method === "bank" && JSON.stringify(r.body.account) === JSON.stringify({ type: "bank", account_holder_name: "Asha Sen", upi_id: null, account_number_last4: "9012", ifsc: "HDFC0001234" }) && !r.text.includes("123456789012") && !String(row.account_number_enc).includes("123456789012"));
-      r = await put({ method: "credits" });
-      check("switching to credits keeps the saved account; back to bank without sending it uses the saved one", r.body.method === "credits" && r.body.account.account_number_last4 === "9012" && (await put({ method: "bank" })).body.method === "bank");
-      pushes.length = 0;
-      r = await put({ method: "bank", account: upi });
-      await flush();
-      check("replacing it with a UPI id: unused fields null, and the customer is told their refund account changed", JSON.stringify(r.body.account) === JSON.stringify({ type: "upi", account_holder_name: "Asha Sen", upi_id: "asha@okbank", account_number_last4: null, ifsc: null }) && pushes.some((p) => p.id === C.id && p.title === "Refund account updated"));
+      // --- no payout details are accepted any more
+      const gone = [
+        await call(C, "GET", "/profile/refund-settings"),
+        await call(C, "PUT", "/profile/refund-settings", { method: "bank", account: { type: "upi", account_holder_name: "Asha Sen", upi_id: "asha@okbank" } }),
+        await call(C, "DELETE", "/profile/refund-settings/account"),
+      ];
+      check("/profile/refund-settings (GET, PUT, account DELETE) no longer exists (404) and nothing is stored", gone.every((x) => x.status === 404) && !(await db("customer_refund_settings").where({ customer_id: C.id }).first()));
 
-      // --- the seam: every refund path honours the choice
+      // A choice left over in the table from the removed feature must change nothing.
+      await db("customer_refund_settings").insert({ customer_id: C.id, method: "bank", account_type: "upi", account_holder_name: "Asha Sen", upi_id: "asha@okbank" });
+
+      // --- every refund path goes to Fengle credits
+      const creditedOnce = async (orderId, kind) => {
+        const rows = await rowsOf(orderId);
+        return rows.length === 1 && rows[0].method === "credits" && rows[0].status === "credited" && rows[0].kind === kind && rows[0].account_type === null && rows[0].upi_id === null;
+      };
       const o1 = await paidOnline(C);
-      const before = await wallet(C);
+      let before = await wallet(C);
       await cancel(C, o1);
-      let rows = await rowsOf(o1);
-      check("customer cancel of a paid UPI order with 'bank' chosen: a PENDING bank refund, nothing added to the wallet, order marked refunded", rows.length === 1 && rows[0].method === "bank" && rows[0].status === "pending" && rows[0].kind === "customer_cancel" && (await wallet(C)) === before && (await db("orders").where({ id: o1 }).first()).payment_status === "refunded");
-      const view = await call(C, "GET", `/orders/${o1}`);
-      const rf = view.body.order.refunds;
-      check("GET /orders/:id (customer) shows refunds[] with the contract's fields: destination 'UPI asha@okbank', pending, no reference yet", rf.length === 1 && Object.keys(rf[0]).sort().join() === "amount,created_at,destination,id,method,paid_at,reference,status" && rf[0].method === "bank" && rf[0].status === "pending" && rf[0].destination === "UPI asha@okbank" && rf[0].reference === null && rf[0].paid_at === null && typeof rf[0].amount === "number");
-
-      const o2 = await paidOnline(PLAIN);
-      const plainBefore = await wallet(PLAIN);
-      await cancel(PLAIN, o2);
-      const plainRf = (await call(PLAIN, "GET", `/orders/${o2}`)).body.order.refunds;
-      check("a customer who never chose anything gets Fengle credits as before ('credited', destination null)", (await wallet(PLAIN)) > plainBefore && plainRf[0].method === "credits" && plainRf[0].status === "credited" && plainRf[0].destination === null);
+      check("customer cancel of a paid UPI order: credited to the wallet, even with an old 'bank' row left over", (await creditedOnce(o1, "customer_cancel")) && (await wallet(C)) > before && (await db("orders").where({ id: o1 }).first()).payment_status === "refunded");
+      const rf = (await call(C, "GET", `/orders/${o1}`)).body.order.refunds;
+      check("GET /orders/:id (customer) keeps refunds[] with the same fields; destination, reference, paid_at null", rf.length === 1 && Object.keys(rf[0]).sort().join() === "amount,created_at,destination,id,method,paid_at,reference,status" && rf[0].method === "credits" && rf[0].status === "credited" && rf[0].destination === null && rf[0].reference === null && rf[0].paid_at === null && typeof rf[0].amount === "number");
 
       await devtools.addCredit("8000080001", 1000);
       const o3 = await place(C, "wallet");
-      const credit3 = await wallet(C);
+      before = await wallet(C);
       await cancel(C, o3);
-      check("an order paid with Fengle credits always returns to credits, even with 'bank' chosen", (await rowsOf(o3))[0].method === "credits" && (await wallet(C)) > credit3);
+      check("an order paid with Fengle credits returns to credits", (await creditedOnce(o3, "customer_cancel")) && (await wallet(C)) > before);
 
       const o4 = await paidOnline(C, [d1, d2]);
       pushes.length = 0;
+      before = await wallet(C);
       await call(kTok, "POST", `/orders/${o4}/accept`, { unavailable_item_ids: [d2] });
       await flush();
-      rows = await rowsOf(o4);
-      check("dropped items at accept: the part refund goes to the bank, and the push says so (not 'refunded to your wallet')", rows.length === 1 && rows[0].method === "bank" && rows[0].kind === "dropped_items" && Number(rows[0].amount) > 0 && pushes.some((p) => /will be sent to your bank \/ UPI account/.test(p.body || "")) && !pushes.some((p) => /refunded to your wallet/.test(p.body || "")));
+      let rows = await rowsOf(o4);
+      check("dropped items at accept: the part refund is credited and the push says 'refunded to your wallet'", (await creditedOnce(o4, "dropped_items")) && Number(rows[0].amount) > 0 && (await wallet(C)) > before && pushes.some((p) => /was refunded to your wallet/.test(p.body || "")) && !pushes.some((p) => /bank|UPI/.test(p.body || "")));
       const today = new Date(Date.now() + 330 * 60000).toISOString().slice(0, 10);
       const report = await kitchenReports.salesReport(K, "day", today);
-      check("the kitchen sales report still counts a bank-routed dropped-item refund (it has no wallet note)", report.summary ? report.summary.refunded_value >= Number(rows[0].amount) : JSON.stringify(report).includes(`"refunded_value":${Number(rows[0].amount)}`));
+      check("the kitchen sales report counts the dropped-item refund", report.summary ? report.summary.refunded_value >= Number(rows[0].amount) : JSON.stringify(report).includes(`"refunded_value":${Number(rows[0].amount)}`));
 
       const o5 = await paidOnline(C);
       const adminCancel = await call(ops, "POST", `/admin/orders/${o5}/cancel`, { reason: "Kitchen closed early" });
       rows = await rowsOf(o5);
-      check("admin cancel: bank refund with the admin's reason; admin order detail lists it", adminCancel.status === 200 && rows[0].method === "bank" && rows[0].kind === "admin_cancel" && /Kitchen closed early/.test(rows[0].reason) && (await call(sup, "GET", `/admin/orders/${o5}`)).body.refunds.length === 1);
+      check("admin cancel: credited with the admin's reason; admin order detail lists it", adminCancel.status === 200 && (await creditedOnce(o5, "admin_cancel")) && /Kitchen closed early/.test(rows[0].reason) && (await call(sup, "GET", `/admin/orders/${o5}`)).body.refunds.length === 1);
 
       const o6 = await paidOnline(C);
       pushes.length = 0;
       await call(kTok, "POST", `/orders/${o6}/reject`, {});
       await flush();
-      check("no other kitchen after a reject: bank refund, message says it goes to the bank", (await rowsOf(o6))[0].kind === "no_kitchen" && (await rowsOf(o6))[0].method === "bank" && pushes.some((p) => /will be sent to your bank/.test(p.body || "")));
+      check("no other kitchen after a reject: credited, and the message says the wallet", (await creditedOnce(o6, "no_kitchen")) && pushes.some((p) => /has been refunded to your wallet/.test(p.body || "")));
 
       const o7 = await place(C, "upi");
       await db("orders").where({ id: o7 }).update({ status: "cancelled", cancelled_at: new Date() });
       await recordCapturedPayment((await db("orders").where({ id: o7 }).first()).razorpay_order_id, "pay_late_rf");
-      check("money arriving after a cancellation also follows the choice", (await rowsOf(o7))[0].method === "bank" && (await rowsOf(o7))[0].kind === "late_payment");
+      check("money arriving after a cancellation is credited too", await creditedOnce(o7, "late_payment"));
 
-      // --- the destination is a snapshot
-      await put({ method: "bank", account: bankAcc });
-      check("changing the account later does not redirect refunds already pending", (await call(C, "GET", `/orders/${o1}`)).body.order.refunds[0].destination === "UPI asha@okbank");
-
-      // --- admin list
-      const list = await call(sup, "GET", "/admin/refunds?status=pending&method=bank&limit=50");
-      const asSupport = list.body.refunds.find((x) => x.order_id === o1);
-      check("every admin role can list; filters work; totals of what is still to be paid", list.status === 200 && list.body.refunds.every((x) => x.status === "pending" && x.method === "bank") && list.body.total === 5 && list.body.pending.count === 5 && list.body.pending.amount > 0 && asSupport.customer_phone === "8000080001" && asSupport.can_move_to_credits === true && asSupport.can_move_to_bank === false);
-      check("search by order number; a bad filter -> 400", (await call(ops, "GET", `/admin/refunds?q=${o5}`)).body.refunds.every((x) => x.order_id === o5 || String(x.customer_phone).includes(String(o5))) && (await call(ops, "GET", "/admin/refunds?status=nope")).status === 400);
-
-      // --- mark paid
-      const target = asSupport.id;
-      check("support cannot mark paid or move (403 forbidden_role); a reference is required", (await call(sup, "POST", `/admin/refunds/${target}/mark-paid`, { reference: "UTR123456" })).body.code === "forbidden_role" && (await call(sup, "POST", `/admin/refunds/${target}/move-to-credits`, {})).body.code === "forbidden_role" && (await call(ops, "POST", `/admin/refunds/${target}/mark-paid`, {})).body.code === "reference_required" && (await call(ops, "POST", "/admin/refunds/999999/mark-paid", { reference: "UTR1" })).status === 404);
-      pushes.length = 0;
-      const paid = await call(ops, "POST", `/admin/refunds/${target}/mark-paid`, { reference: "UTR998877" });
-      await flush();
-      const after = (await call(C, "GET", `/orders/${o1}`)).body.order.refunds[0];
-      check("mark paid: status paid with reference and time, shown to the customer, who is pushed", paid.status === 200 && paid.body.refund.status === "paid" && paid.body.refund.paid_by_name === "Refund Ops" && after.status === "paid" && after.reference === "UTR998877" && after.paid_at !== null && pushes.some((p) => p.id === C.id && p.title === "Refund sent" && p.body.includes("UTR998877")));
-      check("a second mark-paid, or moving a paid one -> 409", (await call(ops, "POST", `/admin/refunds/${target}/mark-paid`, { reference: "UTR1111" })).body.code === "not_pending" && (await call(ops, "POST", `/admin/refunds/${target}/move-to-credits`, {})).status === 409 && (await call(ops, "POST", `/admin/refunds/${target}/move-to-bank`, {})).status === 409);
-
-      // --- move pending bank -> credits, and back
-      const moving = (await rowsOf(o5))[0];
-      const w0 = await wallet(C);
-      const toCredits = await call(ops, "POST", `/admin/refunds/${moving.id}/move-to-credits`, {});
-      check("pending bank -> credits: wallet credited once, status credited, account copy cleared", toCredits.status === 200 && toCredits.body.refund.method === "credits" && toCredits.body.refund.status === "credited" && toCredits.body.refund.account === null && Math.abs((await wallet(C)) - w0 - Number(moving.amount)) < 0.01 && (await call(ops, "POST", `/admin/refunds/${moving.id}/move-to-credits`, {})).status === 409);
-      const w1 = await wallet(C);
-      const back = await call(boss, "POST", `/admin/refunds/${moving.id}/move-to-bank`, {});
-      check("credits -> bank: taken out of the wallet again, pending, to the account saved NOW", back.status === 200 && back.body.refund.method === "bank" && back.body.refund.status === "pending" && back.body.refund.destination === "bank account ending 9012" && Math.abs(w1 - (await wallet(C)) - Number(moving.amount)) < 0.01);
-      const asOps = (await call(ops, "GET", "/admin/refunds?status=pending")).body.refunds.find((x) => x.id === moving.id);
-      const asSup = (await call(sup, "GET", "/admin/refunds?status=pending")).body.refunds.find((x) => x.id === moving.id);
-      check("full account number only for super_admin / ops; support sees the last 4", asOps.account.account_number === "123456789012" && asSup.account.account_number === undefined && asSup.account.account_number_last4 === "9012" && !(await call(sup, "GET", "/admin/refunds")).text.includes("123456789012"));
-      const walletOrder = (await rowsOf(o3))[0];
-      check("a Fengle-credits order can never be moved to a bank (409 not_eligible)", (await call(ops, "POST", `/admin/refunds/${walletOrder.id}/move-to-bank`, {})).body.code === "not_eligible");
-      const plainRow = (await rowsOf(o2))[0];
-      check("no saved account -> 409 account_required", (await call(ops, "POST", `/admin/refunds/${plainRow.id}/move-to-bank`, {})).body.code === "account_required");
-      await put({ method: "credits", account: upi }, PLAIN);
-      await db("users").where({ id: PLAIN.id }).update({ wallet_balance: 5 });
-      check("credits already spent -> 409 insufficient_wallet, nothing changes", (await call(ops, "POST", `/admin/refunds/${plainRow.id}/move-to-bank`, {})).body.code === "insufficient_wallet" && (await wallet(PLAIN)) === 5 && (await rowsOf(o2))[0].method === "credits");
-
-      // --- removal
-      r = await call(C, "DELETE", "/profile/refund-settings/account");
-      check("DELETE removes the saved account and returns to credits; pending refunds keep their own copy", r.status === 200 && JSON.stringify(r.body) === JSON.stringify({ method: "credits", account: null }) && (await db("order_refunds").where({ id: moving.id }).first()).account_number_enc !== null);
-      const o8 = await paidOnline(C);
-      await cancel(C, o8);
-      check("afterwards refunds go to credits", (await rowsOf(o8))[0].method === "credits");
-      const [gone] = await db("users").insert({ name: "Leaving Customer", phone: "8000080009", wallet_balance: 0 });
-      await put({ method: "bank", account: upi }, { token: signToken({ id: gone, type: "customer" }) });
-      await db("users").where({ id: gone }).delete();
-      check("deleting a customer's account removes their saved refund account", !(await db("customer_refund_settings").where({ customer_id: gone }).first()));
+      // --- admin: a read-only list
+      const list = await call(sup, "GET", `/admin/refunds?q=${o5}`);
+      const row = list.body.refunds.find((x) => x.order_id === o5);
+      check("every admin role can list; same fields as before with account null and nothing to move or pay", list.status === 200 && row && row.method === "credits" && row.account === null && row.destination === null && row.can_move_to_credits === false && row.can_move_to_bank === false && list.body.pending.count === 0 && list.body.pending.amount === 0);
+      check("filters still validate", (await call(ops, "GET", "/admin/refunds?status=nope")).status === 400 && (await call(ops, "GET", "/admin/refunds?method=bank")).body.total === 0);
+      check("the pay and move actions are gone (404)", (await call(ops, "POST", `/admin/refunds/${row.id}/mark-paid`, { reference: "UTR1" })).status === 404 && (await call(ops, "POST", `/admin/refunds/${row.id}/move-to-bank`, {})).status === 404 && (await call(ops, "POST", `/admin/refunds/${row.id}/move-to-credits`, {})).status === 404);
     } finally {
       push.sendToOwner = realSend;
-      if (savedKey === undefined) delete process.env.BANK_DATA_KEY; else process.env.BANK_DATA_KEY = savedKey;
       for (const r of otherRiders) await db("riders").where({ id: r.id }).update({ status: r.status });
       await new Promise((resolve) => server.close(resolve));
     }
   }
 
-  console.log("\n--- Test 81: Admin Web Push for a bank / UPI refund waiting to be paid ---");
+  console.log("\n--- Test 81: Admin Web Push sender: failure log, IPv4-only agent and timeout ---");
   {
     const bcrypt = require("bcrypt");
     const webPush = require("./src/services/adminWebPush.service");
-    const refundsSvc = require("./src/services/refunds.service");
-    const adminRefundsCtl = require("./src/controllers/adminRefunds.controller");
     await db("admin_push_subscriptions").delete();
-    const [adminId] = await db("admins").insert({ name: "Refund Push Admin", email: "refundpush@webpush.test", password_hash: await bcrypt.hash("a-long-password-1", 4), role: "ops" });
-    await db("admin_push_subscriptions").insert({ admin_id: adminId, endpoint: "https://fcm.googleapis.com/fcm/send/refund-push-test", p256dh: "p256dh-x", auth: "auth-x" });
+    const [adminId] = await db("admins").insert({ name: "Push Sender Admin", email: "sender@webpush.test", password_hash: await bcrypt.hash("a-long-password-1", 4), role: "ops" });
+    await db("admin_push_subscriptions").insert({ admin_id: adminId, endpoint: "https://fcm.googleapis.com/fcm/send/sender-test", p256dh: "p256dh-x", auth: "auth-x" });
     const keys = require("web-push").generateVAPIDKeys();
-    const saved = { pub: process.env.WEB_PUSH_PUBLIC_KEY, priv: process.env.WEB_PUSH_PRIVATE_KEY, bank: process.env.BANK_DATA_KEY };
+    const saved = { pub: process.env.WEB_PUSH_PUBLIC_KEY, priv: process.env.WEB_PUSH_PRIVATE_KEY };
     const realSend = webPush.sender.send;
     const realError = console.error;
-    const sent = [], logged = [];
-    let behaviour = () => {};
-    webPush.sender.send = async (sub, body, options) => { behaviour(); sent.push({ payload: JSON.parse(body), options }); return { statusCode: 201 }; };
-    const flush = () => new Promise((resolve) => setTimeout(resolve, 300));
+    const logged = [];
     try {
-      process.env.WEB_PUSH_PUBLIC_KEY = keys.publicKey; process.env.WEB_PUSH_PRIVATE_KEY = keys.privateKey; process.env.BANK_DATA_KEY = "c".repeat(64);
-      const mkCust = async (name, phone) => (await db("users").insert({ name, phone, wallet_balance: 0 }))[0];
-      const upiCust = await mkCust("Meera Das", "8000081001"), bankCust = await mkCust("8000081002", "8000081002"), creditsCust = await mkCust("Plain Person", "8000081003");
-      await refundsSvc.saveSettings(upiCust, { method: "bank", account: { type: "upi", account_holder_name: "Meera Das", upi_id: "meera@okbank" } });
-      await refundsSvc.saveSettings(bankCust, { method: "bank", account: { type: "bank", account_holder_name: "R Roy", account_number: "987654321098", ifsc: "HDFC0001234" } });
-      const mkOrder = async (customer, method = "upi") => {
-        const [id] = await db("orders").insert({ customer_id: customer, status: "cancelled", payment_method: method, payment_status: "refunded", item_total: 250, delivery_fee: 0, cgst_amount: 0, sgst_amount: 0, grand_total: 250, commission_amount: 0, delivery_lat: 22.5, delivery_lng: 88.4, delivery_address: "Push St" });
-        return db("orders").where({ id }).first();
-      };
-      const refund = (order, amount = 250) => db.transaction((trx) => refundsSvc.recordRefund(order, amount, "customer_cancel", trx));
-      const rowOf = (order) => db("order_refunds").where({ order_id: order.id }).first();
-
-      const o1 = await mkOrder(upiCust);
-      sent.length = 0;
-      await refund(o1);
-      await flush();
-      const r1 = await rowOf(o1);
-      check("a new bank / UPI refund pushes the admins once", sent.length === 1);
-      const p = sent[0] && sent[0].payload;
-      check("title 'Refund to pay · ₹250', body 'Order #<id> · <name> · UPI', url /refunds, tag refund-<id>", p.title === "Refund to pay · ₹250" && p.body === `Order #${o1.id} · Meera Das · UPI` && p.url === "/refunds" && p.tag === `refund-${r1.id}` && Object.keys(p).sort().join() === "body,tag,title,url");
-      check("TTL 24 h, urgency normal; no UPI id or phone in the payload", sent[0].options.TTL === 86400 && sent[0].options.urgency === "normal" && !/meera@okbank|8000081001/.test(JSON.stringify(p)));
-
-      const o2 = await mkOrder(bankCust);
-      sent.length = 0;
-      await refund(o2, 120.5);
-      await flush();
-      check("a bank account refund shows only the last 4; a name that is a phone number becomes 'Customer'", sent.length === 1 && sent[0].payload.title === "Refund to pay · ₹120.50" && sent[0].payload.body === `Order #${o2.id} · Customer · Bank account ending 1098` && !/987654321098|8000081002/.test(JSON.stringify(sent[0].payload)));
-
-      sent.length = 0;
-      await refund(await mkOrder(creditsCust));
-      await refund(await mkOrder(upiCust, "wallet"));
-      await flush();
-      check("a refund to Fengle credits (no choice made, or a credits-paid order) pushes nothing", sent.length === 0);
-
-      const o3 = await mkOrder(upiCust);
-      sent.length = 0;
-      await db.transaction(async (trx) => { await refundsSvc.recordRefund(o3, 250, "customer_cancel", trx); throw new Error("rolled back"); }).catch(() => {});
-      await flush();
-      check("a refund whose transaction rolls back is never announced", sent.length === 0 && !(await rowOf(o3)));
-
-      // moves and mark-paid
-      const act = async (fn, id, body = {}) => { const r = fakeRes(); await adminRefundsCtl[fn](fakeReq(body, { id: String(id) }, { id: adminId, type: "admin", role: "ops" }), r); return r; };
-      sent.length = 0;
-      await act("moveToCredits", r1.id);
-      await flush();
-      check("moving a pending refund to credits pushes nothing", sent.length === 0);
-      await act("moveToBank", r1.id);
-      await flush();
-      check("moving it back to the bank pushes again (it is waiting to be paid), same tag", sent.length === 1 && sent[0].payload.tag === `refund-${r1.id}`);
-      sent.length = 0;
-      await act("markPaid", r1.id, { reference: "UTR555" });
-      await flush();
-      check("mark paid sends no admin push", sent.length === 0);
-
-      // failures never reach the refund, and the log says why
+      process.env.WEB_PUSH_PUBLIC_KEY = keys.publicKey; process.env.WEB_PUSH_PRIVATE_KEY = keys.privateKey;
+      webPush.sender.send = async () => { throw Object.assign(new Error(""), { name: "AggregateError", errors: [{ code: "ETIMEDOUT" }, { code: "ENETUNREACH" }] }); };
       console.error = (...a) => logged.push(a.join(" "));
-      behaviour = () => { throw Object.assign(new Error(""), { name: "AggregateError", errors: [{ code: "ETIMEDOUT" }, { code: "ENETUNREACH" }] }); };
-      const o4 = await mkOrder(upiCust);
-      await refund(o4);
-      await flush();
+      await webPush.sendToAllAdmins({ title: "t", body: "b", url: "/", tag: "x" }, { ttl: 60 });
       console.error = realError;
-      check("a failing send never affects the refund, and the log names the push host and the network codes", (await rowOf(o4)).status === "pending" && logged.some((l) => l.includes("fcm.googleapis.com") && l.includes("ETIMEDOUT,ENETUNREACH") && !l.includes("refund-push-test")));
-      behaviour = () => {};
+      check("a failing send does not throw, and the log names the push host and the network codes", logged.some((l) => l.includes("fcm.googleapis.com") && l.includes("ETIMEDOUT,ENETUNREACH") && !l.includes("sender-test")));
+      webPush.sender.send = realSend;
 
       // the real sender (library stubbed): IPv4-only agent and a timeout, or Apple's push service is unreachable from the server
       const lib = require("web-push");
@@ -7392,16 +7267,10 @@ async function main() {
       lib.sendNotification = async (subscription, payload, options) => { seen = options; return { statusCode: 201 }; };
       try { await realSend({ endpoint: "https://web.push.apple.com/test", keys: { p256dh: "p", auth: "a" } }, "{}", { TTL: 60, urgency: "normal" }); } finally { lib.sendNotification = realLibSend; }
       check("every real send goes over IPv4 only with a timeout, keeping the TTL and urgency", seen && seen.agent.options.family === 4 && seen.timeout === 10000 && seen.TTL === 60 && seen.urgency === "normal");
-
-      delete process.env.WEB_PUSH_PUBLIC_KEY; delete process.env.WEB_PUSH_PRIVATE_KEY;
-      sent.length = 0;
-      await refund(await mkOrder(upiCust));
-      await flush();
-      check("with no VAPID keys nothing is sent", sent.length === 0);
     } finally {
       console.error = realError;
       webPush.sender.send = realSend;
-      for (const [k, v] of [["WEB_PUSH_PUBLIC_KEY", saved.pub], ["WEB_PUSH_PRIVATE_KEY", saved.priv], ["BANK_DATA_KEY", saved.bank]]) { if (v === undefined) delete process.env[k]; else process.env[k] = v; }
+      for (const [k, v] of [["WEB_PUSH_PUBLIC_KEY", saved.pub], ["WEB_PUSH_PRIVATE_KEY", saved.priv]]) { if (v === undefined) delete process.env[k]; else process.env[k] = v; }
     }
   }
 
