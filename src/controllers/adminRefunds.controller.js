@@ -1,6 +1,7 @@
 const db = require("../config/db");
 const wallet = require("../services/wallet.service");
 const refunds = require("../services/refunds.service");
+const adminWebPush = require("../services/adminWebPush.service");
 const bank = require("../services/riderBank.service");
 const push = require("../services/push.service");
 const { paginationParams } = require("../utils/pagination");
@@ -144,6 +145,7 @@ async function moveToBank(req, res) {
   });
   if (result === "insufficient") return res.status(409).json({ error: "The customer has already used some of these credits: the wallet no longer holds the amount", code: "insufficient_wallet" });
   if (result === "changed") return res.status(409).json({ error: "This refund changed meanwhile. Reload and try again.", code: "not_credited" });
+  adminWebPush.notifyPendingRefund(id); // it is waiting to be paid again (after the commit above)
   res.json({ refund: await one(id, req) });
 }
 

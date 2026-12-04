@@ -2,6 +2,7 @@ const db = require("../config/db");
 const wallet = require("./wallet.service");
 const bank = require("./riderBank.service"); // the same encryption and key (BANK_DATA_KEY) as the rider / kitchen payout accounts
 const push = require("./push.service");
+const adminWebPush = require("./adminWebPush.service");
 
 /**
  * Customer refunds. Every order refund goes through recordRefund() (the one seam): Fengle credits by default, or a bank / UPI transfer
@@ -123,7 +124,9 @@ async function recordRefund(order, amount, kind, trx, note) {
     order_id: order.id, customer_id: order.customer_id, amount, method: toBank ? "bank" : "credits", status: toBank ? "pending" : "credited", kind, reason,
     ...(toBank ? snapshotOf(settings) : {}),
   };
-  await trx("order_refunds").insert(row);
+  const [refundId] = await trx("order_refunds").insert(row);
+  // The admins are told only once the whole cancel / accept has committed (a rolled-back refund is never announced).
+  if (toBank) trx.executionPromise.then(() => adminWebPush.notifyPendingRefund(refundId)).catch(() => {});
   return { method: row.method, status: row.status };
 }
 

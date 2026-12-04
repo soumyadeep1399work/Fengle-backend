@@ -7303,6 +7303,100 @@ async function main() {
     }
   }
 
+  console.log("\n--- Test 81: Admin Web Push for a bank / UPI refund waiting to be paid ---");
+  {
+    const bcrypt = require("bcrypt");
+    const webPush = require("./src/services/adminWebPush.service");
+    const refundsSvc = require("./src/services/refunds.service");
+    const adminRefundsCtl = require("./src/controllers/adminRefunds.controller");
+    await db("admin_push_subscriptions").delete();
+    const [adminId] = await db("admins").insert({ name: "Refund Push Admin", email: "refundpush@webpush.test", password_hash: await bcrypt.hash("a-long-password-1", 4), role: "ops" });
+    await db("admin_push_subscriptions").insert({ admin_id: adminId, endpoint: "https://fcm.googleapis.com/fcm/send/refund-push-test", p256dh: "p256dh-x", auth: "auth-x" });
+    const keys = require("web-push").generateVAPIDKeys();
+    const saved = { pub: process.env.WEB_PUSH_PUBLIC_KEY, priv: process.env.WEB_PUSH_PRIVATE_KEY, bank: process.env.BANK_DATA_KEY };
+    const realSend = webPush.sender.send;
+    const realError = console.error;
+    const sent = [], logged = [];
+    let behaviour = () => {};
+    webPush.sender.send = async (sub, body, options) => { behaviour(); sent.push({ payload: JSON.parse(body), options }); return { statusCode: 201 }; };
+    const flush = () => new Promise((resolve) => setTimeout(resolve, 300));
+    try {
+      process.env.WEB_PUSH_PUBLIC_KEY = keys.publicKey; process.env.WEB_PUSH_PRIVATE_KEY = keys.privateKey; process.env.BANK_DATA_KEY = "c".repeat(64);
+      const mkCust = async (name, phone) => (await db("users").insert({ name, phone, wallet_balance: 0 }))[0];
+      const upiCust = await mkCust("Meera Das", "8000081001"), bankCust = await mkCust("8000081002", "8000081002"), creditsCust = await mkCust("Plain Person", "8000081003");
+      await refundsSvc.saveSettings(upiCust, { method: "bank", account: { type: "upi", account_holder_name: "Meera Das", upi_id: "meera@okbank" } });
+      await refundsSvc.saveSettings(bankCust, { method: "bank", account: { type: "bank", account_holder_name: "R Roy", account_number: "987654321098", ifsc: "HDFC0001234" } });
+      const mkOrder = async (customer, method = "upi") => {
+        const [id] = await db("orders").insert({ customer_id: customer, status: "cancelled", payment_method: method, payment_status: "refunded", item_total: 250, delivery_fee: 0, cgst_amount: 0, sgst_amount: 0, grand_total: 250, commission_amount: 0, delivery_lat: 22.5, delivery_lng: 88.4, delivery_address: "Push St" });
+        return db("orders").where({ id }).first();
+      };
+      const refund = (order, amount = 250) => db.transaction((trx) => refundsSvc.recordRefund(order, amount, "customer_cancel", trx));
+      const rowOf = (order) => db("order_refunds").where({ order_id: order.id }).first();
+
+      const o1 = await mkOrder(upiCust);
+      sent.length = 0;
+      await refund(o1);
+      await flush();
+      const r1 = await rowOf(o1);
+      check("a new bank / UPI refund pushes the admins once", sent.length === 1);
+      const p = sent[0] && sent[0].payload;
+      check("title 'Refund to pay · ₹250', body 'Order #<id> · <name> · UPI', url /refunds, tag refund-<id>", p.title === "Refund to pay · ₹250" && p.body === `Order #${o1.id} · Meera Das · UPI` && p.url === "/refunds" && p.tag === `refund-${r1.id}` && Object.keys(p).sort().join() === "body,tag,title,url");
+      check("TTL 24 h, urgency normal; no UPI id or phone in the payload", sent[0].options.TTL === 86400 && sent[0].options.urgency === "normal" && !/meera@okbank|8000081001/.test(JSON.stringify(p)));
+
+      const o2 = await mkOrder(bankCust);
+      sent.length = 0;
+      await refund(o2, 120.5);
+      await flush();
+      check("a bank account refund shows only the last 4; a name that is a phone number becomes 'Customer'", sent.length === 1 && sent[0].payload.title === "Refund to pay · ₹120.50" && sent[0].payload.body === `Order #${o2.id} · Customer · Bank account ending 1098` && !/987654321098|8000081002/.test(JSON.stringify(sent[0].payload)));
+
+      sent.length = 0;
+      await refund(await mkOrder(creditsCust));
+      await refund(await mkOrder(upiCust, "wallet"));
+      await flush();
+      check("a refund to Fengle credits (no choice made, or a credits-paid order) pushes nothing", sent.length === 0);
+
+      const o3 = await mkOrder(upiCust);
+      sent.length = 0;
+      await db.transaction(async (trx) => { await refundsSvc.recordRefund(o3, 250, "customer_cancel", trx); throw new Error("rolled back"); }).catch(() => {});
+      await flush();
+      check("a refund whose transaction rolls back is never announced", sent.length === 0 && !(await rowOf(o3)));
+
+      // moves and mark-paid
+      const act = async (fn, id, body = {}) => { const r = fakeRes(); await adminRefundsCtl[fn](fakeReq(body, { id: String(id) }, { id: adminId, type: "admin", role: "ops" }), r); return r; };
+      sent.length = 0;
+      await act("moveToCredits", r1.id);
+      await flush();
+      check("moving a pending refund to credits pushes nothing", sent.length === 0);
+      await act("moveToBank", r1.id);
+      await flush();
+      check("moving it back to the bank pushes again (it is waiting to be paid), same tag", sent.length === 1 && sent[0].payload.tag === `refund-${r1.id}`);
+      sent.length = 0;
+      await act("markPaid", r1.id, { reference: "UTR555" });
+      await flush();
+      check("mark paid sends no admin push", sent.length === 0);
+
+      // failures never reach the refund, and the log says why
+      console.error = (...a) => logged.push(a.join(" "));
+      behaviour = () => { throw Object.assign(new Error(""), { name: "AggregateError", errors: [{ code: "ETIMEDOUT" }, { code: "ENETUNREACH" }] }); };
+      const o4 = await mkOrder(upiCust);
+      await refund(o4);
+      await flush();
+      console.error = realError;
+      check("a failing send never affects the refund, and the log names the push host and the network codes", (await rowOf(o4)).status === "pending" && logged.some((l) => l.includes("fcm.googleapis.com") && l.includes("ETIMEDOUT,ENETUNREACH") && !l.includes("refund-push-test")));
+      behaviour = () => {};
+
+      delete process.env.WEB_PUSH_PUBLIC_KEY; delete process.env.WEB_PUSH_PRIVATE_KEY;
+      sent.length = 0;
+      await refund(await mkOrder(upiCust));
+      await flush();
+      check("with no VAPID keys nothing is sent", sent.length === 0);
+    } finally {
+      console.error = realError;
+      webPush.sender.send = realSend;
+      for (const [k, v] of [["WEB_PUSH_PUBLIC_KEY", saved.pub], ["WEB_PUSH_PRIVATE_KEY", saved.priv], ["BANK_DATA_KEY", saved.bank]]) { if (v === undefined) delete process.env[k]; else process.env[k] = v; }
+    }
+  }
+
   console.log(`\n=== ${pass} passed, ${fail} failed ===`);
   process.exit(fail > 0 ? 1 : 0);
 }

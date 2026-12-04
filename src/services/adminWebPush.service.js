@@ -76,19 +76,28 @@ async function countFor(adminId) {
 
 // ---- sending ----------------------------------------------------------------
 /** Sends one payload to a list of subscription rows. 404 / 410 = the browser is gone: delete the row. Never throws. Returns { sent, failed }. */
-async function deliver(rows, payload, { ttl = TTL_SECONDS } = {}) {
+/** Why a send failed, for the log: network failures arrive as an AggregateError whose own message is empty, so name the codes and the push host. */
+function failureDetail(err, endpoint) {
+  let host = "?";
+  try { host = new URL(endpoint).hostname; } catch { /* keep "?" */ }
+  const codes = Array.isArray(err && err.errors) ? [...new Set(err.errors.map((e) => e && (e.code || e.message)).filter(Boolean))].join(",") : "";
+  const what = codes || (err && (err.code || err.message || err.name)) || String(err);
+  return `${host}: ${String(what).slice(0, 160)}`;
+}
+
+async function deliver(rows, payload, { ttl = TTL_SECONDS, urgency = "high" } = {}) {
   const body = JSON.stringify(payload);
   let sent = 0;
   let failed = 0;
   await Promise.all(rows.map(async (row) => {
     try {
-      await sender.send({ endpoint: row.endpoint, keys: { p256dh: row.p256dh, auth: row.auth } }, body, { TTL: ttl, urgency: "high" });
+      await sender.send({ endpoint: row.endpoint, keys: { p256dh: row.p256dh, auth: row.auth } }, body, { TTL: ttl, urgency });
       sent += 1;
       await db("admin_push_subscriptions").where({ id: row.id }).update({ last_success_at: new Date() });
     } catch (err) {
       failed += 1;
       if (err && (err.statusCode === 404 || err.statusCode === 410)) await db("admin_push_subscriptions").where({ id: row.id }).delete();
-      else console.error(`[web-push] send failed (${(err && err.statusCode) || "error"}): ${String((err && err.message) || err).slice(0, 160)}`);
+      else console.error(`[web-push] ${new Date().toISOString()} send failed (${(err && err.statusCode) || "error"}) ${failureDetail(err, row.endpoint)}`);
     }
   }));
   return { sent, failed };
@@ -190,7 +199,31 @@ function notifyNewOrder(orderId) {
   });
 }
 
+/**
+ * A bank / UPI refund is waiting to be paid by hand: tell the admins once, when the row becomes (method bank, status pending) - a new bank
+ * refund, or a credited one moved to the bank. Call it only AFTER the transaction has committed. The payload never carries the account
+ * number, the UPI id or the phone. TTL 24 h (still actionable), normal urgency.
+ */
+function notifyPendingRefund(refundId) {
+  if (!configured()) return;
+  push.notifyLater(async () => {
+    const r = await db("order_refunds").where({ id: refundId }).first("id", "order_id", "customer_id", "amount", "method", "status", "account_type", "account_number_last4");
+    if (!r || r.method !== "bank" || r.status !== "pending") return;
+    const customer = await db("users").where({ id: r.customer_id }).first("name");
+    // A name that is only a phone number must not put the phone in the alert.
+    const name = customer && customer.name && !/\d{6,}/.test(customer.name) ? customer.name.slice(0, 40) : "Customer";
+    const destination = r.account_type === "upi" ? "UPI" : `Bank account ending ${r.account_number_last4}`;
+    await sendToAllAdmins({
+      title: `Refund to pay · ${rupees(r.amount)}`,
+      body: `Order #${r.order_id} · ${name} · ${destination}`,
+      url: "/refunds",
+      tag: `refund-${r.id}`,
+    }, { ttl: TTL_SECONDS, urgency: "normal" });
+  });
+}
+
 module.exports = {
+  notifyPendingRefund,
   notifyNewOrder, ORDER_TTL_SECONDS,
   sender, configured, publicKey, endpointAllowed, validateSubscription, subscribe, unsubscribe, countFor, deliver, sendToAllAdmins, sendToAdmin, preview,
   notifyNewCustomerTicket, notifyNewPartnerTicket, notifyPartnerReply, TTL_SECONDS, PREVIEW_CHARS,
