@@ -53,7 +53,7 @@ app.use(
 );
 
 app.get("/health", (req, res) => {
-  res.json({ status: "ok", timestamp: new Date().toISOString() });
+  res.json({ status: "ok", environment: require("./utils/appEnv").environment(), timestamp: new Date().toISOString() });
 });
 
 app.use("/api/v1", routes);

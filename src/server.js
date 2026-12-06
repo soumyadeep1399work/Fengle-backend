@@ -1,4 +1,6 @@
 require("dotenv").config();
+const { assertStagingIsolated } = require("./utils/appEnv");
+assertStagingIsolated(); // a server labelled staging must not be able to reach anything live
 const app = require("./app");
 
 const PORT = process.env.PORT || 4000;

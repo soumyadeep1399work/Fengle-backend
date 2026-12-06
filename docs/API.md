@@ -35,7 +35,9 @@ node scripts/advance-order.js <orderId> --to=delivered  # up to a step (or --all
 node scripts/add-credit.js <10-digit phone> <amount>    # e.g. 6558899886 500 — the customer must have logged in once
 ```
 
-Same thing over HTTP (no auth): `POST /dev/orders/:id/advance` with optional `{ to }` → `{ orderId, status, steps, notes, eta_minutes, rider_id, payment_status }`; `POST /dev/wallet/credit` with `{ phone, amount }` → `{ phone, added, balance }`. Errors: 409 for advance (unknown/cancelled order), 400 for credit. If no rider is free the dev rider (9000000201) is assigned directly. A **delivered order still needs its kitchen rated or skipped** before the customer can place another order (the rating gate applies to dev orders too).
+**Staging server** (`APP_ENV=staging`, see `deploy/staging/RUNBOOK.md`): `GET /health` also returns `environment` (`staging`; on the live server `production`). The dev routes are mounted there too (with `ENABLE_DEV_TOOLS=true`) but every `/dev/*` call needs the header `X-Dev-Key: <DEV_TOOLS_KEY>` (403 without it); on a developer's own machine they stay open as described here. The live server never mounts them.
+
+Same thing over HTTP (no auth on a developer's machine): `POST /dev/orders/:id/advance` with optional `{ to }` → `{ orderId, status, steps, notes, eta_minutes, rider_id, payment_status }`; `POST /dev/wallet/credit` with `{ phone, amount }` → `{ phone, added, balance }`. Errors: 409 for advance (unknown/cancelled order), 400 for credit. If no rider is free the dev rider (9000000201) is assigned directly. A **delivered order still needs its kitchen rated or skipped** before the customer can place another order (the rating gate applies to dev orders too).
 
 ### Dev seed data
 

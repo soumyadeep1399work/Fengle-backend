@@ -1,6 +1,7 @@
 const express = require("express");
 
 const router = express.Router();
+router.use(require("../utils/appEnv").requireDevKey); // only bites on staging (NODE_ENV=production); a developer's own machine stays open
 
 // Dev/test tools — this whole router is NOT mounted when NODE_ENV=production
 // (see routes/index.js). Never move any of these into an always-mounted router:

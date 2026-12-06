@@ -43,8 +43,9 @@ router.get("/onboarding-slides", require("../controllers/onboardingSlides.contro
 router.get("/app-notice", require("../controllers/appNotices.controller").getLive); // public: the Customer app's popup notice (newest live one or null)
 router.use("/partner", partnerDocumentRoutes); // partner.fengle.in document portal
 
-// Dev/test tools (last-otp, advance order, add credit) exist only outside production.
-if (process.env.NODE_ENV !== "production") {
+// Dev/test tools (last-otp, advance order, add credit) exist only outside production, plus on the separate staging server (APP_ENV=staging +
+// ENABLE_DEV_TOOLS=true, behind a key: utils/appEnv.js). The live server never mounts them.
+if (require("../utils/appEnv").devToolsEnabled()) {
   router.use("/dev", require("./dev.routes"));
 }
 

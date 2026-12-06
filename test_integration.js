@@ -7274,6 +7274,75 @@ async function main() {
     }
   }
 
+  console.log("\n--- Test 82: Staging server: environment label on /health, dev tools only behind a key, isolation from live settings ---");
+  {
+    const http = require("http");
+    const { spawnSync } = require("child_process");
+    const appEnv = require("./src/utils/appEnv");
+    const app = require("./src/app");
+    const server = await new Promise((resolve) => { const s = http.createServer(app).listen(0, () => resolve(s)); });
+    const base = `http://127.0.0.1:${server.address().port}`;
+    const keys = ["APP_ENV", "NODE_ENV", "ENABLE_DEV_TOOLS", "DEV_TOOLS_KEY"];
+    const saved = Object.fromEntries(keys.map((k) => [k, process.env[k]]));
+    const restore = () => { for (const k of keys) { if (saved[k] === undefined) delete process.env[k]; else process.env[k] = saved[k]; } };
+    const reply = (headers = {}) => new Promise((resolve) => {
+      let status = 0, nexted = false;
+      const res = { status(s) { status = s; return this; }, json() { resolve({ status, nexted }); return this; } };
+      appEnv.requireDevKey({ get: (h) => headers[h.toLowerCase()] }, res, () => { nexted = true; resolve({ status: 200, nexted }); });
+    });
+    try {
+      delete process.env.APP_ENV;
+      const live = await (await fetch(`${base}/health`)).json();
+      check("/health says which server it is: with no APP_ENV it reports NODE_ENV, plus status and timestamp", live.status === "ok" && live.environment === (process.env.NODE_ENV || "development") && typeof live.timestamp === "string");
+      process.env.APP_ENV = "staging";
+      check("with APP_ENV=staging /health reports environment 'staging'", (await (await fetch(`${base}/health`)).json()).environment === "staging");
+
+      // who may mount the dev tools
+      process.env.NODE_ENV = "production"; delete process.env.APP_ENV; delete process.env.ENABLE_DEV_TOOLS;
+      check("the live server (production, no APP_ENV) never has dev tools, even if ENABLE_DEV_TOOLS is set", !appEnv.devToolsEnabled() && (process.env.ENABLE_DEV_TOOLS = "true") && !appEnv.devToolsEnabled());
+      process.env.APP_ENV = "staging"; delete process.env.ENABLE_DEV_TOOLS;
+      check("staging has them only with ENABLE_DEV_TOOLS=true", !appEnv.devToolsEnabled() && (process.env.ENABLE_DEV_TOOLS = "true") && appEnv.devToolsEnabled());
+      process.env.NODE_ENV = "development"; delete process.env.APP_ENV; delete process.env.ENABLE_DEV_TOOLS;
+      check("a developer's own machine keeps them, without a key", appEnv.devToolsEnabled() && (await reply()).nexted === true);
+
+      // the key
+      process.env.NODE_ENV = "production"; process.env.APP_ENV = "staging"; process.env.ENABLE_DEV_TOOLS = "true";
+      process.env.DEV_TOOLS_KEY = "k".repeat(24);
+      check("on staging the dev tools need the X-Dev-Key: none or a wrong one is 403, the right one passes", (await reply()).status === 403 && (await reply({ "x-dev-key": "wrong" })).status === 403 && (await reply({ "x-dev-key": "k".repeat(24) })).nexted === true);
+      process.env.DEV_TOOLS_KEY = "short";
+      check("a key under 16 characters is never accepted (not even when sent back exactly)", (await reply({ "x-dev-key": "short" })).status === 403);
+      delete process.env.DEV_TOOLS_KEY;
+      check("with no key configured nothing gets in (an empty header is not a match)", (await reply({ "x-dev-key": "" })).status === 403);
+    } finally {
+      restore();
+      await new Promise((resolve) => server.close(resolve));
+    }
+
+    // isolation from the live system
+    const good = {
+      APP_ENV: "staging", DB_HOST: "127.0.0.1", DEMO_LOGIN_PHONES: "9000000301", DEMO_LOGIN_OTP: "482916", ENABLE_DEV_TOOLS: "true", DEV_TOOLS_KEY: "x".repeat(32),
+      PUBLIC_BASE_URL: "https://staging-api.fengle.in", ONLINE_PAYMENTS_ENABLED: "false",
+    };
+    check("a clean staging config has no problems and starts", appEnv.stagingProblems(good).length === 0 && (() => { appEnv.assertStagingIsolated(good); return true; })());
+    const bad = (extra) => appEnv.stagingProblems({ ...good, ...extra });
+    check("a live S3 bucket, AWS keys, a Fast2SMS key or a live Razorpay key each stop it", bad({ AWS_S3_BUCKET: "fengle-uploads" }).length === 1 && bad({ AWS_S3_PRIVATE_BUCKET: "fengle-private-documents" }).length === 1 && bad({ AWS_ACCESS_KEY_ID: "AKIA" }).length === 1 && bad({ FAST2SMS_API_KEY: "key" }).length === 1 && bad({ RAZORPAY_KEY_ID: "rzp_live_abc" }).length === 1);
+    check("no Razorpay keys is fine only with online payment switched off (cash on delivery); otherwise payments would be faked as successful", appEnv.stagingProblems(good).length === 0 && bad({ ONLINE_PAYMENTS_ENABLED: "true" }).length === 1 && bad({ ONLINE_PAYMENTS_ENABLED: undefined }).length === 1 && bad({ ONLINE_PAYMENTS_ENABLED: "true", RAZORPAY_KEY_ID: "rzp_test_abc", RAZORPAY_KEY_SECRET: "secret" }).length === 0);
+    const payment = require("./src/services/payment.service");
+    const savedSwitch = process.env.ONLINE_PAYMENTS_ENABLED;
+    process.env.ONLINE_PAYMENTS_ENABLED = "false";
+    check("with the switch off the app-facing online payment is unavailable (the apps grey out UPI / card; the server refuses such orders)", payment.onlinePaymentsEnabled() === false);
+    if (savedSwitch === undefined) delete process.env.ONLINE_PAYMENTS_ENABLED; else process.env.ONLINE_PAYMENTS_ENABLED = savedSwitch;
+    check("a remote database, the live domain, a missing demo OTP or a weak dev key each stop it", bad({ DB_HOST: "10.0.0.5" }).length === 1 && bad({ PUBLIC_BASE_URL: "https://api.fengle.in" }).length === 1 && bad({ PUBLIC_API_URL: "https://admin.fengle.in/x" }).length === 1 && bad({ DEMO_LOGIN_OTP: "12" }).length === 1 && bad({ DEMO_LOGIN_PHONES: "" }).length === 1 && bad({ DEV_TOOLS_KEY: "short" }).length === 1);
+    let refused = "";
+    try { appEnv.assertStagingIsolated({ ...good, AWS_S3_BUCKET: "fengle-uploads", FAST2SMS_API_KEY: "key" }); } catch (err) { refused = err.message; }
+    check("a server labelled staging with live settings refuses to start and lists every problem", /Refusing to start as staging/.test(refused) && /AWS_S3_BUCKET/.test(refused) && /FAST2SMS_API_KEY/.test(refused));
+    check("the check does nothing on any other server (the live .env is never judged)", (() => { appEnv.assertStagingIsolated({ NODE_ENV: "production", AWS_S3_BUCKET: "fengle-uploads", FAST2SMS_API_KEY: "key" }); return true; })());
+
+    // the staging seed refuses to run anywhere but staging (before it opens the database)
+    const run = spawnSync(process.execPath, ["scripts/seed-staging.js"], { cwd: __dirname, env: { ...process.env, APP_ENV: "", NODE_ENV: "production" }, encoding: "utf8" });
+    check("scripts/seed-staging.js refuses to run without APP_ENV=staging (exit 1, nothing seeded)", run.status === 1 && /staging server only/.test(run.stderr));
+  }
+
   console.log(`\n=== ${pass} passed, ${fail} failed ===`);
   process.exit(fail > 0 ? 1 : 0);
 }
