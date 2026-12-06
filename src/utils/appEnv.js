@@ -34,6 +34,8 @@ function stagingProblems(env = process.env) {
   if ((env.RAZORPAY_KEY_ID || "").trim().startsWith("rzp_live_")) problems.push("RAZORPAY_KEY_ID is a LIVE key: staging takes rzp_test_ keys only");
   if (!["127.0.0.1", "localhost", "::1"].includes((env.DB_HOST || "").trim())) problems.push("DB_HOST must be this machine (127.0.0.1): staging has its own database");
   if (/\/\/(api|admin|partner)\.fengle\.in/i.test(`${env.PUBLIC_BASE_URL || ""} ${env.PUBLIC_API_URL || ""}`)) problems.push("PUBLIC_BASE_URL / PUBLIC_API_URL point at the live domain");
+  // The partner portal link the apps show ("Upload your documents") defaults to the LIVE portal, which talks to the live API: staging must name its own
+  if (!set("PARTNER_PORTAL_URL") || /\/\/partner\.fengle\.in/i.test(env.PARTNER_PORTAL_URL)) problems.push("PARTNER_PORTAL_URL must be set to a non-live address (its default is the live partner portal, partner.fengle.in)");
   // Without Razorpay keys an online payment "succeeds" by itself (the dev stub), so staging must either switch online payment off (cash on delivery
   // only: the apps then show UPI / card as unavailable) or have real TEST keys.
   const hasRazorpayKeys = set("RAZORPAY_KEY_ID") && set("RAZORPAY_KEY_SECRET");

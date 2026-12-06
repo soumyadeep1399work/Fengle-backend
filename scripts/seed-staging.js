@@ -6,7 +6,8 @@
 // Safe to re-run. It (1) runs the dev catalog seed (scripts/seed.js: categories, dishes, 7 kitchens, 1 rider), then adds
 // (2) two more riders, (3) test customers with Fengle credits, (4) one admin per role. Kitchens and riders are marked as
 // having accepted the in-app agreement and as approved, so a tester can go straight to ordering (set STAGING_FRESH_PARTNERS=true to
-// leave them fresh and test the agreement + selfie flow instead). Customers 9000000304 / 305 are left WITHOUT the terms popup accepted.
+// leave them fresh and test the agreement + selfie flow instead; the riders also get an approved placeholder Aadhaar, so their documents
+// status is complete). Customers 9000000304 / 305 are left WITHOUT the terms popup accepted.
 //
 // Admin passwords: STAGING_ADMIN_PASSWORD if set, else a random one written to ~/staging-credentials.txt (mode 600). Never printed.
 require("dotenv").config();
@@ -97,6 +98,24 @@ async function main() {
     console.log(`  ${created} admin logins created with STAGING_ADMIN_PASSWORD`);
   } else {
     console.log("  admin logins already exist (password unchanged)");
+  }
+
+  // 5. partner documents: the seeded riders get an approved (placeholder) masked Aadhaar, through the same upload + admin review code the
+  // partner portal and the admin panel use, so their documents status is "complete" (no "Upload your documents" banner, no routing gate).
+  // Skipped with STAGING_FRESH_PARTNERS=true (then the portal flow can be tried), and for a rider that already has an approved Aadhaar.
+  if (process.env.STAGING_FRESH_PARTNERS !== "true") {
+    const partnerDocuments = require("../src/services/partnerDocuments.service");
+    const reviewer = await db("admins").where({ role: "super_admin" }).orderBy("id").first();
+    const png = Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGP4z8DwHwAFAAH/q842iQAAAABJRU5ErkJggg==", "base64");
+    for (const rider of await db("riders").where("phone", "like", "90000002%").select("id", "phone")) {
+      const has = await db("partner_documents").where({ owner_type: "rider", owner_id: rider.id, doc_type: "aadhaar", status: "approved" }).first();
+      if (has) { await partnerDocuments.recomputeValidity("rider", rider.id); continue; }
+      const up = await partnerDocuments.upload("rider", rider.id, { doc_type: "aadhaar" }, { buffer: png });
+      if (up.status !== 201) throw new Error(`document upload for rider ${rider.phone} failed: ${JSON.stringify(up.body)}`);
+      const rv = await partnerDocuments.review(up.body.document.id, reviewer ? reviewer.id : null, "approve");
+      if (rv.status !== 200) throw new Error(`document review for rider ${rider.phone} failed: ${JSON.stringify(rv.body)}`);
+      console.log(`  rider ${rider.phone}: placeholder Aadhaar uploaded and approved`);
+    }
   }
 
   console.log(`Staging seed done, centred on (${CENTER.lat}, ${CENTER.lng}):`);

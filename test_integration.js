@@ -7321,7 +7321,7 @@ async function main() {
     // isolation from the live system
     const good = {
       APP_ENV: "staging", DB_HOST: "127.0.0.1", DEMO_LOGIN_PHONES: "9000000301", DEMO_LOGIN_OTP: "482916", ENABLE_DEV_TOOLS: "true", DEV_TOOLS_KEY: "x".repeat(32),
-      PUBLIC_BASE_URL: "https://staging-api.fengle.in", ONLINE_PAYMENTS_ENABLED: "false",
+      PUBLIC_BASE_URL: "https://staging-api.fengle.in", ONLINE_PAYMENTS_ENABLED: "false", PARTNER_PORTAL_URL: "https://staging-api.fengle.in",
     };
     check("a clean staging config has no problems and starts", appEnv.stagingProblems(good).length === 0 && (() => { appEnv.assertStagingIsolated(good); return true; })());
     const bad = (extra) => appEnv.stagingProblems({ ...good, ...extra });
@@ -7332,6 +7332,7 @@ async function main() {
     process.env.ONLINE_PAYMENTS_ENABLED = "false";
     check("with the switch off the app-facing online payment is unavailable (the apps grey out UPI / card; the server refuses such orders)", payment.onlinePaymentsEnabled() === false);
     if (savedSwitch === undefined) delete process.env.ONLINE_PAYMENTS_ENABLED; else process.env.ONLINE_PAYMENTS_ENABLED = savedSwitch;
+    check("the partner portal link must be set and must not be the live portal (its default)", bad({ PARTNER_PORTAL_URL: undefined }).length === 1 && bad({ PARTNER_PORTAL_URL: "https://partner.fengle.in" }).length === 1 && bad({ PARTNER_PORTAL_URL: "https://staging-api.fengle.in" }).length === 0);
     check("a remote database, the live domain, a missing demo OTP or a weak dev key each stop it", bad({ DB_HOST: "10.0.0.5" }).length === 1 && bad({ PUBLIC_BASE_URL: "https://api.fengle.in" }).length === 1 && bad({ PUBLIC_API_URL: "https://admin.fengle.in/x" }).length === 1 && bad({ DEMO_LOGIN_OTP: "12" }).length === 1 && bad({ DEMO_LOGIN_PHONES: "" }).length === 1 && bad({ DEV_TOOLS_KEY: "short" }).length === 1);
     let refused = "";
     try { appEnv.assertStagingIsolated({ ...good, AWS_S3_BUCKET: "fengle-uploads", FAST2SMS_API_KEY: "key" }); } catch (err) { refused = err.message; }

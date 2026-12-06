@@ -72,7 +72,7 @@ Kitchens `9000000101`-`107` (7 kitchens, the same catalog as the dev seed), ride
 Rs 2000 of Fengle credits each (`304` and `305` have not accepted the terms popup, so that flow can be tried). Kitchens and riders are already approved and have
 accepted the agreement (`STAGING_FRESH_PARTNERS=true` before `seed` leaves them fresh to test the agreement + selfie flow). One admin per role
 (`super@`, `ops@`, `support@staging.fengle.test`); their password is written to `~/staging-credentials.txt` on the VM (mode 600, never printed).
-Everyone logs in with the phone and `DEMO_LOGIN_OTP` from `.env` (`482916` in the template). Any other phone gets "OTP sent" but no code, because nothing is sent.
+The three riders also get an approved placeholder Aadhaar (the same upload + admin-review code as the partner portal and the admin panel), so their documents status is complete and the apps show no "Upload your documents" banner; `PARTNER_PORTAL_URL` must be set to a non-live address (the default is the live portal; the server refuses to boot as staging otherwise). Everyone logs in with the phone and `DEMO_LOGIN_OTP` from `.env` (`482916` in the template). Any other phone gets "OTP sent" but no code, because nothing is sent.
 
 ## 4. Dev tools
 
