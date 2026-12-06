@@ -8,6 +8,7 @@ const riderDispatch = require("../services/riderDispatch.service");
 const riderArrival = require("../services/riderArrival.service");
 const customerDetails = require("../services/customerDetails.service");
 const { stripInternalOrderFields } = require("../utils/orderPrivacy");
+const simulatedRiders = require("../utils/simulatedRiders");
 
 const VEHICLE_TYPES = ["bike", "scooter", "bicycle", "car"];
 
@@ -205,6 +206,8 @@ async function updateLocation(req, res) {
   if (!Number.isFinite(lat) || !Number.isFinite(lng) || lat < -90 || lat > 90 || lng < -180 || lng > 180) {
     return res.status(400).json({ error: "lat and lng must be real coordinates" });
   }
+  // Staging only in practice: while the ride simulator drives this rider, the phone's own pings are ignored (the set is empty on the live server).
+  if (!req.simulated && simulatedRiders.has(req.auth.id)) return res.json({ message: "Location updated", ignored: true });
   const now = Date.now();
   const { heading, recordedAt } = parsePingExtras(body, now);
   const rider = await db("riders").where({ id: req.auth.id }).first("status", "last_known_lat", "last_location_at", "last_location_recorded_at");

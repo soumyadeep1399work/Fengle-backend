@@ -79,6 +79,16 @@ The three riders also get an approved placeholder Aadhaar (the same upload + adm
 Always send the key: `curl -X POST -H "X-Dev-Key: $KEY" "https://staging-api.fengle.in/api/v1/dev/orders/<id>/advance?to=delivered"`.
 `POST /dev/wallet/credit {phone, amount}` adds credit; `GET /dev/last-otp` returns nothing useful (no SMS is ever "sent"). The key is `DEV_TOOLS_KEY` in the VM's `.env`.
 
+### Simulated ride (live tracking from one chair)
+
+```bash
+bash deploy/staging/ride.sh start  <order_id> [speed_kmh] [last_km]   # speed default 25; 5 = test the "slight delay", 100 = quick
+bash deploy/staging/ride.sh stop   <order_id>
+bash deploy/staging/ride.sh status <order_id>
+```
+
+The order must have a rider and be `accepted` (the rider rides to the kitchen: tests `at_pickup`; the customer sees no position yet) or `picked_up` / `on_the_way` (the rider rides from the kitchen to the customer: the Customer app shows the moving dot and the route). `last_km` starts it that many km before the end (`start 123 40 0.3` reaches "arrived" in about a minute). It stops itself at the destination or when the order is delivered or cancelled; starting twice is harmless; real pings from the rider's phone are ignored while it runs. A road path needs `GOOGLE_ROUTES_API_KEY` in the VM's `.env` (without it the ride is a straight line and the app shows no route line). The server refuses this tool unless it is the staging server (details in `docs/API.md`).
+
 ## 5. Safety rails (why staging cannot touch live)
 
 - `deploy-staging.sh` refuses the live IP / hosts / SSH key and refuses any server whose `.env` does not say `APP_ENV=staging`.

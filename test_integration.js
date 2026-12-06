@@ -7344,6 +7344,142 @@ async function main() {
     check("scripts/seed-staging.js refuses to run without APP_ENV=staging (exit 1, nothing seeded)", run.status === 1 && /staging server only/.test(run.stderr));
   }
 
+  console.log("\n--- Test 83: Staging ride simulator: refuses off staging, moves the rider along the road in both phases, stops itself, safe to call twice ---");
+  {
+    const http = require("http");
+    const { signToken } = require("./src/utils/jwt");
+    const app = require("./src/app");
+    const routeDistance = require("./src/services/routeDistance.service");
+    const sim = require("./src/services/rideSimulator.service");
+    const simulatedRiders = require("./src/utils/simulatedRiders");
+    const server = await new Promise((resolve) => { const s = http.createServer(app).listen(0, () => resolve(s)); });
+    const base = `http://127.0.0.1:${server.address().port}/api/v1`;
+    const call = async (who, method, p, body) => {
+      const r = await fetch(base + p, { method, headers: { ...(who ? { Authorization: `Bearer ${who.token}` } : {}), ...(body !== undefined ? { "Content-Type": "application/json" } : {}) }, body: body !== undefined ? JSON.stringify(body) : undefined });
+      const text = await r.text();
+      let json = null; try { json = JSON.parse(text); } catch { /* none */ }
+      return { status: r.status, body: json, text };
+    };
+    const encode = (points) => {
+      let last = [0, 0], out = "";
+      for (const p of points) {
+        const cur = [Math.round(p.lat * 1e5), Math.round(p.lng * 1e5)];
+        for (let i = 0; i < 2; i++) {
+          let v = cur[i] - last[i]; v = v < 0 ? ~(v << 1) : v << 1;
+          while (v >= 0x20) { out += String.fromCharCode((0x20 | (v & 0x1f)) + 63); v >>= 5; }
+          out += String.fromCharCode(v + 63);
+        }
+        last = cur;
+      }
+      return out;
+    };
+    const keys = ["APP_ENV"];
+    const saved = Object.fromEntries(keys.map((k) => [k, process.env[k]]));
+    const realFetchPath = routeDistance.fetchPath, realHasKey = routeDistance.hasKey;
+    const otherRiders = await db("riders").select("id", "status");
+    const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+    const waitStopped = async (id, ms = 15000) => { const t0 = Date.now(); let s; do { s = (await call(null, "GET", `/dev/orders/${id}/ride`)).body; if (!s.running) return s; await sleep(150); } while (Date.now() - t0 < ms); return s; };
+    try {
+      const LAT = 25.05, LNG = 90.95; // the customer's address
+      const KLAT = LAT + 0.01; // the kitchen, ~1.1 km north of it
+      await db("riders").update({ status: "inactive" });
+      const [cat] = await db("categories").insert({ name: "Sim Cat", prep_time_min_minutes: 20, prep_time_max_minutes: 30 });
+      const [dish] = await db("items").insert({ category_id: cat, name: "Sim Dish", price: 100, vendor_cost: 60, created_by_type: "admin" });
+      const [K] = await db("restaurants").insert({ name: "Sim Kitchen", phone: "8700083001", address: "1 Sim Road", lat: KLAT, lng: LNG, radius_km: 5, status: "active" });
+      await db("restaurant_categories").insert({ restaurant_id: K, category_id: cat });
+      await db("restaurant_items").insert({ restaurant_id: K, item_id: dish, is_listed: true, is_available: true });
+      const [gate] = await db("riders").insert({ name: "Sim Gate Rider", phone: "8500000829", status: "active", last_known_lat: LAT, last_known_lng: LNG, wallet_balance: 0 }); // an online rider so orders can be placed
+      const [R] = await db("riders").insert({ name: "Sim Rider", phone: "8500000830", status: "inactive", wallet_balance: 0 });
+      const [cid] = await db("users").insert({ name: "Sim Customer", phone: "8000083001", wallet_balance: 0 });
+      const C = { token: signToken({ id: cid, type: "customer" }) };
+      const kTok = { token: signToken({ id: K, type: "restaurant" }) };
+      const rTok = { token: signToken({ id: R, type: "rider" }) };
+      const place = async () => {
+        const r = fakeRes();
+        await orderController.placeOrder(fakeReq({ items: [{ item_id: dish, quantity: 1 }], delivery_lat: LAT, delivery_lng: LNG, delivery_address: "Sim Address", payment_method: "cod" }, {}, { id: cid, type: "customer" }), r);
+        return r.body.order.id;
+      };
+      const o1 = await place();
+      await db("riders").where({ id: gate }).update({ status: "inactive" });
+      const row = (id) => db("orders").where({ id }).first();
+      const near = (a, b, tol = 2e-5) => Math.abs(Number(a) - Number(b)) < tol;
+      const stored = () => db("riders").where({ id: R }).first();
+      const FAR = { lat: LAT + 0.02, lng: LNG }; // the rider starts ~1.1 km north of the kitchen
+      let pathCalls = 0;
+      routeDistance.hasKey = () => true;
+      routeDistance.fetchPath = async (from0, to0) => { pathCalls += 1; const from = { lat: Number(from0.lat), lng: Number(from0.lng) }, to = { lat: Number(to0.lat), lng: Number(to0.lng) }; return { polyline: encode([from, { lat: (from.lat + to.lat) / 2, lng: from.lng }, to]), distance_m: 1000, duration_s: 240 }; };
+
+      // --- never off staging
+      delete process.env.APP_ENV;
+      const refused = [await call(null, "POST", `/dev/orders/${o1}/ride`, {}), await call(null, "GET", `/dev/orders/${o1}/ride`), await call(null, "POST", `/dev/orders/${o1}/ride/stop`, {})];
+      check("without APP_ENV=staging (the live server, a developer machine) start, status and stop are all refused with 403 and nothing starts", refused.every((r) => r.status === 403 && /staging/i.test(r.body.error)) && simulatedRiders.size === 0 && pathCalls === 0);
+
+      process.env.APP_ENV = "staging";
+      check("a placed order (no rider, not accepted) cannot be simulated: 409 with a reason", (await call(null, "POST", `/dev/orders/${o1}/ride`, {})).status === 409 && (await call(null, "POST", `/dev/orders/999999/ride`, {})).status === 404);
+      await call(kTok, "POST", `/orders/${o1}/accept`, {});
+      const noRider = await call(null, "POST", `/dev/orders/${o1}/ride`, {});
+      check("accepted but no rider yet: 409 'no rider'", noRider.status === 409 && /no rider/i.test(noRider.body.error));
+      await db("orders").where({ id: o1 }).update({ rider_id: R });
+      const noPos = await call(null, "POST", `/dev/orders/${o1}/ride`, {});
+      check("a rider with no known position can't be sent to the kitchen: 409", noPos.status === 409 && /position/i.test(noPos.body.error));
+      check("bad parameters are 400: speed 0 / 999, interval 100, last_km -1", (await call(null, "POST", `/dev/orders/${o1}/ride`, { speed_kmh: 0 })).status === 400 && (await call(null, "POST", `/dev/orders/${o1}/ride`, { speed_kmh: 999 })).status === 400 && (await call(null, "POST", `/dev/orders/${o1}/ride`, { interval_ms: 100 })).status === 400 && (await call(null, "POST", `/dev/orders/${o1}/ride?last_km=-1`, {})).status === 400);
+
+      // --- phase 1: rider heading to the kitchen (to_pickup)
+      await db("riders").where({ id: R }).update({ last_known_lat: FAR.lat, last_known_lng: FAR.lng });
+      const a = await call(null, "POST", `/dev/orders/${o1}/ride`, { speed_kmh: 300, interval_ms: 500, last_km: 0.2 });
+      let s = a.body;
+      let rr = await stored();
+      check("to_pickup starts: running, phase to_pickup, road path from the rider to the kitchen, first ping already stored, heading south", a.status === 200 && s.running === true && s.phase === "to_pickup" && s.route_source === "road" && s.pings === 1 && rr.last_location_at !== null && Number(rr.last_location_heading) > 170 && Number(rr.last_location_heading) < 190 && pathCalls === 1);
+      const again = await call(null, "POST", `/dev/orders/${o1}/ride`, { speed_kmh: 300, interval_ms: 500, last_km: 0.2 });
+      check("calling start twice is safe: it reports the same ride (already_running), no second timer, no second Google call", again.status === 200 && again.body.already_running === true && pathCalls === 1);
+      const phone = await call(rTok, "PATCH", "/riders/me/location", { lat: LAT + 0.5, lng: LNG });
+      check("while a ride runs the rider phone's own pings are ignored (position not dragged away)", phone.status === 200 && phone.body.ignored === true && near((await stored()).last_known_lat, FAR.lat, 0.02));
+      s = await waitStopped(o1);
+      rr = await stored();
+      check("it stops by itself at the kitchen: reason arrived, 100%, last ping exactly on the kitchen", s.running === false && s.stopped_reason === "arrived" && s.progress_percent === 100 && s.remaining_km === 0 && near(rr.last_known_lat, KLAT) && near(rr.last_known_lng, LNG) && simulatedRiders.size === 0);
+      let t = await call(C, "GET", `/orders/${o1}/tracking`);
+      check("the customer's tracking says at_pickup (within 100 m of the kitchen) and still shows no position before pickup", t.status === 200 && t.body.phase === "at_pickup" && t.body.rider.location === null);
+      const back = await call(rTok, "PATCH", "/riders/me/location", { lat: LAT + 0.021, lng: LNG });
+      check("after the ride ends the phone's pings count again", back.status === 200 && back.body.ignored === undefined && near((await stored()).last_known_lat, LAT + 0.021, 1e-6));
+
+      // --- phase 2: carrying the order (to_customer), from the kitchen along the road to the customer
+      await db("orders").where({ id: o1 }).update({ status: "picked_up", picked_up_at: new Date() });
+      const b = await call(null, "POST", `/dev/orders/${o1}/ride`, { speed_kmh: 300, interval_ms: 500, last_km: 0.25 });
+      check("to_customer starts from the picked_up order", b.status === 200 && b.body.phase === "to_customer" && b.body.running === true && b.body.total_km > 1 && b.body.total_km < 1.4);
+      t = await call(C, "GET", `/orders/${o1}/tracking`);
+      check("the customer sees the moving rider, a route line and a distance while it runs (phase to_customer)", t.status === 200 && t.body.phase === "to_customer" && t.body.rider.location && typeof t.body.rider.location.lat === "number" && t.body.rider.location.heading > 170 && t.body.rider.location.heading < 190 && t.body.route && typeof t.body.route.polyline === "string" && t.body.distance_km > 0);
+      s = await waitStopped(o1);
+      rr = await stored();
+      check("it stops at the customer's address: arrived, last ping exactly on the destination", s.stopped_reason === "arrived" && near(rr.last_known_lat, LAT) && near(rr.last_known_lng, LNG));
+      t = await call(C, "GET", `/orders/${o1}/tracking`);
+      check("the customer then sees the rider at the door (distance about 0) with the tracking contract unchanged", t.body.distance_km < 0.02 && Object.keys(t.body).sort().join() === "delayed,destination,distance_km,eta_minutes,phase,poll_after_ms,rider,route,status" && !/Sim Kitchen|1 Sim Road/.test(t.text));
+
+      // --- stops on its own when the order moves on, and on request; stop is safe twice
+      const slow = await call(null, "POST", `/dev/orders/${o1}/ride`, { speed_kmh: 5, interval_ms: 500 });
+      check("a slow ride from the kitchen runs (speed 5 km/h, the way to test the 'slight delay')", slow.status === 200 && slow.body.running === true && slow.body.speed_kmh === 5 && slow.body.remaining_km > 1);
+      await db("orders").where({ id: o1 }).update({ status: "delivered", delivered_at: new Date() });
+      s = await waitStopped(o1);
+      check("the ride stops by itself when the order is delivered", s.running === false && s.stopped_reason === "order_is_delivered" && simulatedRiders.size === 0);
+      await db("orders").where({ id: o1 }).update({ status: "picked_up", delivered_at: null });
+      await call(null, "POST", `/dev/orders/${o1}/ride`, { speed_kmh: 5, interval_ms: 500 });
+      const st1 = await call(null, "POST", `/dev/orders/${o1}/ride/stop`, {});
+      const st2 = await call(null, "POST", `/dev/orders/${o1}/ride/stop`, {});
+      const st3 = await call(null, "POST", `/dev/orders/777777/ride/stop`, {});
+      check("stop on request ends it; stopping again, or an order that never ran, changes nothing and does not fail", st1.body.stopped === true && st1.body.stopped_reason === "stopped" && st2.status === 200 && st2.body.stopped === false && st3.status === 200 && st3.body.running === false);
+      const rst = await call(null, "POST", `/dev/orders/${o1}/ride`, { speed_kmh: 5, interval_ms: 500 });
+      const rst2 = await call(null, "POST", `/dev/orders/${o1}/ride?restart=true`, { speed_kmh: 60, interval_ms: 500 });
+      check("restart=true replaces a running ride (new speed), otherwise a second start is a no-op", rst.body.running === true && rst2.body.running === true && rst2.body.speed_kmh === 60 && !rst2.body.already_running);
+      sim.stop(o1);
+      check("the simulator never changed the order's status or the tracking contract on its own", (await row(o1)).status === "picked_up");
+    } finally {
+      sim._reset();
+      routeDistance.fetchPath = realFetchPath; routeDistance.hasKey = realHasKey;
+      for (const k of keys) { if (saved[k] === undefined) delete process.env[k]; else process.env[k] = saved[k]; }
+      for (const r of otherRiders) await db("riders").where({ id: r.id }).update({ status: r.status });
+      await new Promise((resolve) => server.close(resolve));
+    }
+  }
+
   console.log(`\n=== ${pass} passed, ${fail} failed ===`);
   process.exit(fail > 0 ? 1 : 0);
 }
