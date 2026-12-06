@@ -93,4 +93,4 @@ printf '[Unit]\nAfter=mysql.service\nWants=mysql.service\n' | sudo tee "/etc/sys
 sudo systemctl daemon-reload
 
 echo
-echo "Setup finished. Next: fill in the Razorpay test keys in $APP_DIR/.env, add the DNS record, then 'deploy', 'https' and 'seed'."
+echo "Setup finished. Next: make sure the DNS record points at this VM, then 'deploy', 'https' and 'seed' (cash on delivery only: no payment keys needed)."

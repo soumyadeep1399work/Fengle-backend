@@ -77,7 +77,8 @@ EOF
 set -euo pipefail
 cd ~/"$APP"
 grep -qx 'APP_ENV=staging' .env || { echo "STOP: not a staging .env" >&2; exit 3; }
-NODE_OPTIONS=--max-old-space-size=384 nice -n 10 npm ci --omit=dev --no-audit --no-fund 2>&1 | tail -2
+# `npm install` like the live recipe: the lockfile is not strictly in sync with package.json, so `npm ci` refuses it on npm 10.8
+NODE_OPTIONS=--max-old-space-size=384 nice -n 10 npm install --omit=dev --no-audit --no-fund 2>&1 | tail -2
 # a new VAPID pair (staging is its own web origin); the private key is written to .env and never printed
 if ! grep -q '^WEB_PUSH_PUBLIC_KEY=.' .env; then
   node -e '

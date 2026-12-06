@@ -57,7 +57,7 @@ export STAGING_KEY=<path to the VM's SSH private key>
 
 ./deploy/staging/deploy-staging.sh setup      # packages, Node 20, MySQL, nginx, pm2 at boot, firewall, a fresh .env with its own random secrets
 # now: the DNS record must exist (staging-api.fengle.in -> the VM's IP). No payment keys are needed (cash on delivery only)
-./deploy/staging/deploy-staging.sh deploy     # uploads the committed code (git archive HEAD), npm ci, migrations, new web-push keys, pm2 start
+./deploy/staging/deploy-staging.sh deploy     # uploads the committed code (git archive HEAD), npm install, migrations, new web-push keys, pm2 start
 ./deploy/staging/deploy-staging.sh https      # Let's Encrypt certificate (needs the DNS record to resolve to the VM)
 SEED_CENTER_LAT=22.58 SEED_CENTER_LNG=88.47 ./deploy/staging/deploy-staging.sh seed
 curl https://staging-api.fengle.in/health     # {"status":"ok","environment":"staging",...}
@@ -95,7 +95,7 @@ Customer / Rider / Restaurant builds for staging use `https://staging-api.fengle
 ## Troubleshooting
 
 - `pm2 logs fengle-staging` (or `deploy-staging.sh logs`). The first line of a refused start lists every problem with the config.
-- Out of memory on the 1 GB micro: `deploy-staging.sh status` shows `free -m` and pm2; check swap is on (`swapon --show`). `npm ci` is the heaviest step (it runs under a Node heap cap); MySQL uses ~150 MB with the settings above.
+- Out of memory on the 1 GB micro: `deploy-staging.sh status` shows `free -m` and pm2; check swap is on (`swapon --show`). `npm install` is the heaviest step (it runs under a Node heap cap); MySQL uses ~150 MB with the settings above.
 - 502 from nginx: the API is not running (`pm2 list`, then `logs`). Cannot reach the VM from outside: check the security-list rules in step 1.
 - `certbot` fails: the DNS record is missing or not yet propagated (`dig +short staging-api.fengle.in` must equal the VM's IP).
 - Both live and staging use the same Node major (20). Staging is a good place to try Node 22 before live moves (change the NodeSource line in `setup-vm.sh` on a throw-away VM).
