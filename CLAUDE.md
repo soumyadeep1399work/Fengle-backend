@@ -257,11 +257,17 @@ Brand name: **Fengle**. Palette: deep violet (#4B18A6-ish) + turmeric gold
   `accepted` and unacknowledged (`POST /orders/:id/rider-acknowledge` or pickup), `rider_*`
   order columns reset on every reassignment (so any new code that changes `rider_id` must
   reset them and call `riderAssigned`). There is no accept/decline for riders yet.
-- **Rider arrival** (2026-11-08): `POST /orders/:id/reached-restaurant|reached-customer`
-  stamp the server's clock plus the rider's GPS and its distance to the place, once per
-  order and kind. They never block on distance (the client wants manual exceptions); a far
-  or missing fix just sets `manual`. The GPS detail is admin-only; riders see the two
-  times, kitchens `rider_arrived_at`, customers nothing. `services/riderArrival.service.js`.
+- **Rider arrival** (2026-11-08; the CUSTOMER half changed 2026-12-06, owner's decision after a rider ended an order at the wrong
+  place and could not be reached): `POST /orders/:id/reached-restaurant|reached-customer` stamp the server's clock plus the rider's GPS
+  and its distance to the place, once per order and kind. Restaurant: a tap that never blocks on distance (a far or missing fix just sets
+  `manual`). **Customer: automatic and location-matched** — the rider's own location pings (`PATCH /riders/me/location`) record
+  `reached_customer_at` the moment they are within `CUSTOMER_ARRIVAL_RADIUS_M` (150 m) of the drop-off with a GPS accuracy of 100 m or
+  better (`riderArrival.autoArriveAtCustomer`); the manual endpoint only works from inside that radius (409 `not_at_customer` /
+  `location_required` / `location_not_accurate`; `manual:true` no longer bypasses it), and **`POST /orders/:id/delivered` needs the
+  arrival (409 `not_at_customer`) as well as the OTP**, so a rider can't end an order from somewhere else. Until then the app shows
+  "on the way". The admin "mark delivered" override needs no arrival (the way out for a wrong pin). `CUSTOMER_ARRIVAL_ENFORCED=false`
+  restores the old never-block behaviour (arrival pings still record). The GPS detail is admin-only; riders see the two times, kitchens
+  `rider_arrived_at`, customers nothing. `services/riderArrival.service.js`.
 - **ONE road distance per order** (2026-11-09): kitchen -> drop-off by road
   (`services/routeDistance.service.js`, Google Routes API, cached) is used for the customer
   fee, rider pay and the rider alert, stored on the order (`route_*`); kitchen matching and

@@ -775,8 +775,10 @@ async function acknowledgeAsRider(req, res) {
 
 /**
  * POST /orders/:id/reached-restaurant and /reached-customer { lat?, lng?, accuracy_m?, manual? } - the rider's arrival button. See
- * riderArrival.service.js: server clock, GPS kept with its distance, never blocked on distance, recorded once (a repeat returns the stored
- * values). Only the order's assigned rider (404 otherwise). Reaching the restaurant also tells the kitchen.
+ * riderArrival.service.js: server clock, GPS kept with its distance, recorded once (a repeat returns the stored values). Restaurant: never
+ * blocked on distance. Customer: recorded automatically by location pings; this call works only from within the arrival radius (409
+ * not_at_customer / location_required / location_not_accurate otherwise). Only the order's assigned rider (404 otherwise). Reaching the
+ * restaurant also tells the kitchen.
  */
 function reachedHandler(kind) {
   return async (req, res) => {
@@ -786,7 +788,7 @@ function reachedHandler(kind) {
     const v = riderArrival.validate(req.body);
     if (v.error) return res.status(400).json({ error: v.error });
     const result = await riderArrival.record(order, kind, v.value);
-    if (result.error) return res.status(result.status).json({ error: result.error });
+    if (result.error) return res.status(result.status).json({ error: result.error, ...(result.code ? { code: result.code } : {}), ...(result.distance_m !== undefined ? { distance_m: result.distance_m } : {}) });
     if (!result.already_recorded && kind === "restaurant") {
       await markRiderAcknowledged(id); // arriving is also a response: it ends the alarm
       notifyLater(() => orderPush.riderArrived(id));
@@ -848,6 +850,11 @@ async function markDelivered(req, res) {
   if (!order) return res.status(404).json({ error: "Order not found" });
   if (Number(order.rider_id) !== Number(req.auth.id)) return res.status(403).json({ error: "Not your assigned delivery" });
   if (order.status !== "on_the_way") return res.status(409).json({ error: "Order must be on the way first" });
+
+  // The rider's own location has to have matched the customer's (recorded automatically by the location pings) before delivery can be confirmed.
+  if (riderArrival.customerEnforced() && !order.reached_customer_at) {
+    return res.status(409).json({ code: "not_at_customer", error: "You can confirm delivery only after you reach the customer's location. It is recorded automatically when you arrive; until then the order stays 'on the way'." });
+  }
 
   if (order.delivery_otp && String(delivery_otp ?? "").trim() !== String(order.delivery_otp)) {
     return res.status(400).json({ error: "Incorrect delivery code. Please confirm the code with the customer before marking this delivered." });

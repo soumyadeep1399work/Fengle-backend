@@ -4,6 +4,7 @@
 process.env.ORDER_CANCEL_BUFFER_SECONDS = "1"; // fast buffer so the expiry test below doesn't need to sleep 2 minutes
 process.env.RATE_LIMIT_DISABLED = "1"; // the suite fires hundreds of HTTP calls from one address; Test 53 turns the per-IP limits back on
 process.env.OTP_RESEND_COOLDOWN_SECONDS = "0"; // the per-phone OTP throttle is switched off for the suite; Test 49 turns it on
+process.env.CUSTOMER_ARRIVAL_ENFORCED = "false"; // older tests deliver without being at the customer; Test 84 turns the rule (the default) back on
 require("dotenv").config();
 const db = require("./src/config/db");
 const routing = require("./src/services/routing.service");
@@ -7451,6 +7452,7 @@ async function main() {
       s = await waitStopped(o1);
       rr = await stored();
       check("it stops at the customer's address: arrived, last ping exactly on the destination", s.stopped_reason === "arrived" && near(rr.last_known_lat, LAT) && near(rr.last_known_lng, LNG));
+      check("the simulated ride's last ping (exactly at the address) also records the arrival automatically: reached_customer_at set, not manual", (await row(o1)).reached_customer_at !== null && (await row(o1)).reached_customer_manual === 0);
       t = await call(C, "GET", `/orders/${o1}/tracking`);
       check("the customer then sees the rider at the door (distance about 0) with the tracking contract unchanged", t.body.distance_km < 0.02 && Object.keys(t.body).sort().join() === "delayed,destination,distance_km,eta_minutes,phase,poll_after_ms,rider,route,status" && !/Sim Kitchen|1 Sim Road/.test(t.text));
 
@@ -7476,6 +7478,136 @@ async function main() {
       routeDistance.fetchPath = realFetchPath; routeDistance.hasKey = realHasKey;
       for (const k of keys) { if (saved[k] === undefined) delete process.env[k]; else process.env[k] = saved[k]; }
       for (const r of otherRiders) await db("riders").where({ id: r.id }).update({ status: r.status });
+      await new Promise((resolve) => server.close(resolve));
+    }
+  }
+
+  console.log("\n--- Test 84: 'Reached customer' is automatic and location-matched; delivery needs it (a rider can't end an order from somewhere else) ---");
+  {
+    const http = require("http");
+    const bcrypt = require("bcrypt");
+    const { signToken } = require("./src/utils/jwt");
+    const app = require("./src/app");
+    const server = await new Promise((resolve) => { const s = http.createServer(app).listen(0, () => resolve(s)); });
+    const base = `http://127.0.0.1:${server.address().port}/api/v1`;
+    const call = async (who, method, p, body) => {
+      const r = await fetch(base + p, { method, headers: { ...(who ? { Authorization: `Bearer ${who.token}` } : {}), ...(body !== undefined ? { "Content-Type": "application/json" } : {}) }, body: body !== undefined ? JSON.stringify(body) : undefined });
+      const text = await r.text();
+      let json = null; try { json = JSON.parse(text); } catch { /* none */ }
+      return { status: r.status, body: json, text };
+    };
+    const keys = ["CUSTOMER_ARRIVAL_ENFORCED", "CUSTOMER_ARRIVAL_RADIUS_M"];
+    const saved = Object.fromEntries(keys.map((k) => [k, process.env[k]]));
+    delete process.env.CUSTOMER_ARRIVAL_ENFORCED; delete process.env.CUSTOMER_ARRIVAL_RADIUS_M; // the default: enforced, 150 m
+    const otherRiders = await db("riders").select("id", "status");
+    try {
+      const LAT = 26.05, LNG = 91.95; // the customer's address
+      const KLAT = LAT + 0.01;
+      const at = (dLat) => ({ lat: LAT + dLat, lng: LNG }); // dLat 0.001 = about 111 m north of the address
+      await db("riders").update({ status: "inactive" });
+      const [cat] = await db("categories").insert({ name: "Arr2 Cat", prep_time_min_minutes: 20, prep_time_max_minutes: 30 });
+      const [dish] = await db("items").insert({ category_id: cat, name: "Arr2 Dish", price: 100, vendor_cost: 60, created_by_type: "admin" });
+      const [K] = await db("restaurants").insert({ name: "Arr2 Kitchen", phone: "8700084001", address: "1 Arr Road", lat: KLAT, lng: LNG, radius_km: 5, status: "active" });
+      await db("restaurant_categories").insert({ restaurant_id: K, category_id: cat });
+      await db("restaurant_items").insert({ restaurant_id: K, item_id: dish, is_listed: true, is_available: true });
+      const [gate] = await db("riders").insert({ name: "Arr2 Gate", phone: "8500000839", status: "active", last_known_lat: LAT, last_known_lng: LNG, wallet_balance: 0 });
+      const [R] = await db("riders").insert({ name: "Arr2 Rider", phone: "8500000840", status: "inactive", wallet_balance: 0 });
+      const [R2] = await db("riders").insert({ name: "Arr2 Rider Two", phone: "8500000841", status: "inactive", wallet_balance: 0 });
+      const rTok = { token: signToken({ id: R, type: "rider" }) };
+      const r2Tok = { token: signToken({ id: R2, type: "rider" }) };
+      const custs = [];
+      for (let i = 0; i < 6; i++) { const [id] = await db("users").insert({ name: `Arr2 Customer ${i}`, phone: `80000840${i}0`, wallet_balance: 0 }); custs.push(id); }
+      const place = async (i) => {
+        const r = fakeRes();
+        await orderController.placeOrder(fakeReq({ items: [{ item_id: dish, quantity: 1 }], delivery_lat: LAT, delivery_lng: LNG, delivery_address: "Arr2 Address", payment_method: "cod" }, {}, { id: custs[i], type: "customer" }), r);
+        return r.body.order.id;
+      };
+      const os = []; for (let i = 0; i < 6; i++) os.push(await place(i));
+      await db("riders").where({ id: gate }).update({ status: "inactive" });
+      const [o1, o2, o3, o4, o5, o6] = os;
+      const row = (id) => db("orders").where({ id }).first();
+      const carry = (id, rider, status = "on_the_way") => db("orders").where({ id }).update({ status, rider_id: rider, picked_up_at: new Date(), accepted_at: new Date(), reached_customer_at: null });
+      const ping = (tok, body) => call(tok, "PATCH", "/riders/me/location", body);
+      const reach = (tok, id, body) => call(tok, "POST", `/orders/${id}/reached-customer`, body);
+
+      // --- automatic arrival from the rider's own pings
+      await carry(o1, R);
+      await ping(rTok, at(0.05)); // ~5.5 km away
+      check("far from the customer (5.5 km) a ping records nothing", (await row(o1)).reached_customer_at === null);
+      await ping(rTok, at(0.002)); // ~220 m
+      check("still outside the 150 m radius (220 m): nothing recorded, the order stays 'on the way'", (await row(o1)).reached_customer_at === null && (await row(o1)).status === "on_the_way");
+      await ping(rTok, { ...at(0.0008), accuracy: 500 }); // ~90 m but the GPS says +-500 m
+      check("a position reported as inaccurate (+-500 m) proves nothing: not recorded", (await row(o1)).reached_customer_at === null);
+      await ping(rTok, { ...at(0.0008), accuracy: 12 });
+      let r1 = await row(o1);
+      check("a ping within 150 m with a good fix records the arrival by itself: time, GPS, distance (~90 m), accuracy, NOT manual", r1.reached_customer_at !== null && r1.reached_customer_distance_m > 60 && r1.reached_customer_distance_m < 130 && Number(r1.reached_customer_accuracy_m) === 12 && r1.reached_customer_manual === 0 && Math.abs(Number(r1.reached_customer_lat) - (LAT + 0.0008)) < 1e-6);
+      const stamped = r1.reached_customer_at;
+      await ping(rTok, at(0.0001));
+      check("recorded once: a later, closer ping does not change it", new Date((await row(o1)).reached_customer_at).getTime() === new Date(stamped).getTime());
+      const view = await call(rTok, "GET", `/orders/${o1}`);
+      check("the Rider app reads reached_customer_at on the order (that is what flips the screen from 'on the way' to 'reached')", view.status === 200 && !!view.body.order.reached_customer_at);
+      const custView = await call({ token: signToken({ id: custs[0], type: "customer" }) }, "GET", `/orders/${o1}/tracking`);
+      check("and the customer's tracking says 'arrived'", custView.status === 200 && custView.body.phase === "arrived");
+
+      // a rider's ping never marks somebody else's order, nor one that is not picked up yet
+      await carry(o2, R2);
+      await ping(rTok, at(0.0001));
+      check("another rider's ping at the address does not mark this order", (await row(o2)).reached_customer_at === null);
+      await db("orders").where({ id: o3 }).update({ status: "accepted", rider_id: R, reached_customer_at: null });
+      await ping(rTok, at(0.0001));
+      check("an order still 'accepted' (not picked up) is never marked by a ping", (await row(o3)).reached_customer_at === null);
+
+      // --- delivery needs the arrival
+      const d2 = await row(o2);
+      const noArrival = await call(r2Tok, "POST", `/orders/${o2}/delivered`, { delivery_otp: d2.delivery_otp, cod_amount_collected: Number(d2.grand_total) });
+      check("confirming delivery from somewhere else: 409 not_at_customer, even with the right OTP, and the order stays on the way", noArrival.status === 409 && noArrival.body.code === "not_at_customer" && (await row(o2)).status === "on_the_way");
+      const d1 = await row(o1);
+      const wrongOtp = await call(rTok, "POST", `/orders/${o1}/delivered`, { delivery_otp: "0000", cod_amount_collected: Number(d1.grand_total) });
+      check("after arriving the OTP is still checked (wrong code 400)", wrongOtp.status === 400 && (await row(o1)).status === "on_the_way");
+      const ok = await call(rTok, "POST", `/orders/${o1}/delivered`, { delivery_otp: d1.delivery_otp, cod_amount_collected: Number(d1.grand_total) });
+      check("after arriving, the right OTP + COD amount delivers it", ok.status === 200 && (await row(o1)).status === "delivered");
+
+      // --- the manual endpoint only works from inside the radius
+      await carry(o4, R);
+      const far = await reach(rTok, o4, { ...at(0.05), accuracy_m: 10 });
+      check("reached-customer pressed 5.5 km away: 409 not_at_customer with the distance, nothing recorded", far.status === 409 && far.body.code === "not_at_customer" && far.body.distance_m > 5000 && /automatically/.test(far.body.error) && (await row(o4)).reached_customer_at === null);
+      const flagged = await reach(rTok, o4, { ...at(0.05), manual: true });
+      check("manual:true no longer bypasses the location", flagged.status === 409 && flagged.body.code === "not_at_customer");
+      const noGps = await reach(rTok, o4, {});
+      check("no location at all: 409 location_required", noGps.status === 409 && noGps.body.code === "location_required" && (await row(o4)).reached_customer_at === null);
+      const poor = await reach(rTok, o4, { ...at(0.0003), accuracy_m: 400 });
+      check("a poor GPS fix: 409 location_not_accurate", poor.status === 409 && poor.body.code === "location_not_accurate");
+      const near = await reach(rTok, o4, { ...at(0.0005), accuracy_m: 8 });
+      check("pressed from inside the radius: recorded, distance stored, not manual", near.status === 200 && near.body.arrival.manual === false && near.body.arrival.distance_m < 100 && (await row(o4)).reached_customer_at !== null);
+
+      // --- the radius is configurable
+      await carry(o5, R);
+      await ping(rTok, at(0.0027)); // ~300 m
+      const before = (await row(o5)).reached_customer_at;
+      process.env.CUSTOMER_ARRIVAL_RADIUS_M = "400";
+      await ping(rTok, at(0.0027));
+      delete process.env.CUSTOMER_ARRIVAL_RADIUS_M;
+      check("CUSTOMER_ARRIVAL_RADIUS_M is configurable: 300 m is outside 150 m, inside 400 m", before === null && (await row(o5)).reached_customer_at !== null);
+
+      // --- the admin override does not need the arrival
+      await carry(o6, R2);
+      const adminId = (await db("admins").insert({ name: "Arr2 Ops", email: "ops@arr2.test", password_hash: await bcrypt.hash("a-long-password-1", 4), role: "ops" }))[0];
+      const aTok = { token: signToken({ id: adminId, type: "admin" }) };
+      const d6 = await row(o6);
+      const forced = await call(aTok, "POST", `/admin/orders/${o6}/mark-delivered`, { reason: "Customer could not give the code", cod_amount_collected: Number(d6.grand_total) });
+      check("an admin can still mark an order delivered with no arrival (the way out when the customer's pin is wrong)", forced.status === 200 && (await row(o6)).status === "delivered");
+
+      // --- the switch (CUSTOMER_ARRIVAL_ENFORCED=false) restores the old behaviour, automatic arrival aside
+      await db("orders").where({ id: o2 }).update({ reached_customer_at: null });
+      process.env.CUSTOMER_ARRIVAL_ENFORCED = "false";
+      const lax = await reach(r2Tok, o2, { ...at(0.05) });
+      const lax2 = await call(r2Tok, "POST", `/orders/${o2}/delivered`, { delivery_otp: d2.delivery_otp, cod_amount_collected: Number(d2.grand_total) });
+      delete process.env.CUSTOMER_ARRIVAL_ENFORCED;
+      check("with CUSTOMER_ARRIVAL_ENFORCED=false the old rules return: a far press is recorded as manual and delivery is allowed", lax.status === 200 && lax.body.arrival.manual === true && lax2.status === 200 && (await row(o2)).status === "delivered");
+    } finally {
+      for (const k of keys) { if (saved[k] === undefined) delete process.env[k]; else process.env[k] = saved[k]; }
+      for (const r of otherRiders) await db("riders").where({ id: r.id }).update({ status: r.status });
+      await db("admins").where("email", "like", "%@arr2.test").delete();
       await new Promise((resolve) => server.close(resolve));
     }
   }

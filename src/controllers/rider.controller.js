@@ -218,6 +218,8 @@ async function updateLocation(req, res) {
   await db("riders").where({ id: req.auth.id }).update({
     last_known_lat: lat, last_known_lng: lng, last_location_at: new Date(now), last_location_recorded_at: recordedAt || new Date(now), last_location_heading: heading,
   });
+  // Arrival at the customer is recorded here, from the rider's own position: the order's "reached customer" is never a button the rider can press anywhere.
+  await riderArrival.autoArriveAtCustomer(req.auth.id, { lat, lng, accuracy_m: body.accuracy !== undefined && body.accuracy !== null && body.accuracy !== "" && Number.isFinite(Number(body.accuracy)) ? Number(body.accuracy) : null });
   // A rider who was online without a known position only becomes assignable now; and a waiting order may be nearer to this ping.
   // Not on every ping: a rider with a delivery cannot be given another, and a free one at most once per PING_DISPATCH_GAP_MS.
   if (rider && rider.status === "active") {

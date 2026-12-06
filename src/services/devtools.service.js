@@ -79,6 +79,8 @@ async function advanceOrder(orderId, { to } = {}) {
     } else if (from === "picked_up") {
       await call(orderController.markOnTheWay, { params: { id: order.id }, auth: { id: order.rider_id, type: "rider" } });
     } else if (from === "on_the_way") {
+      // Delivery needs the rider's arrival at the customer (normally recorded by their location pings): stamp it, as a manual one
+      await db("orders").where({ id: order.id }).whereNull("reached_customer_at").update({ reached_customer_at: new Date(), reached_customer_manual: true });
       // A trusted dev tool with direct DB access, so it can read the delivery
       // code itself rather than needing it typed in — a real rider can't.
       const body = { delivery_otp: order.delivery_otp, ...(order.payment_method === "cod" ? { cod_amount_collected: Number(order.grand_total) } : {}) };
