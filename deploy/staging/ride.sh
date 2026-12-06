@@ -33,8 +33,9 @@ speed="${3:-25}"; last="${4:-}"
 [[ "$speed" =~ ^[0-9.]+$ ]] || { echo "speed_kmh must be a number." >&2; exit 1; }
 [ -z "$last" ] || [[ "$last" =~ ^[0-9.]+$ ]] || { echo "last_km must be a number." >&2; exit 1; }
 
+extra=""; if [ "$action" = restart ]; then extra="&restart=true"; fi
 case "$action" in
-  start|restart) method=POST; path="orders/$order/ride?speed_kmh=$speed${last:+&last_km=$last}$([ "$action" = restart ] && echo '&restart=true')" ;;
+  start|restart) method=POST; path="orders/$order/ride?speed_kmh=$speed${last:+&last_km=$last}$extra" ;;
   stop)          method=POST; path="orders/$order/ride/stop" ;;
   status)        method=GET;  path="orders/$order/ride" ;;
 esac
