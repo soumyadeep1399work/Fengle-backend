@@ -55,9 +55,13 @@ DB_PASS=$(cat "$HOME/.staging-db-password")
 sudo systemctl enable --now mysql
 sudo mysql <<SQL
 CREATE DATABASE IF NOT EXISTS fengle_staging CHARACTER SET utf8mb4;
+-- skip_name_resolve is on, so a TCP connection to 127.0.0.1 is matched as '127.0.0.1', not 'localhost': grant both
 CREATE USER IF NOT EXISTS 'fengle_staging'@'localhost' IDENTIFIED BY '${DB_PASS}';
 ALTER USER 'fengle_staging'@'localhost' IDENTIFIED BY '${DB_PASS}';
+CREATE USER IF NOT EXISTS 'fengle_staging'@'127.0.0.1' IDENTIFIED BY '${DB_PASS}';
+ALTER USER 'fengle_staging'@'127.0.0.1' IDENTIFIED BY '${DB_PASS}';
 GRANT ALL PRIVILEGES ON fengle_staging.* TO 'fengle_staging'@'localhost';
+GRANT ALL PRIVILEGES ON fengle_staging.* TO 'fengle_staging'@'127.0.0.1';
 FLUSH PRIVILEGES;
 SQL
 
