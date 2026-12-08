@@ -21,6 +21,8 @@ const adminPush = require("../controllers/adminPush.controller");
 const adminRefunds = require("../controllers/adminRefunds.controller");
 const partnerDocuments = require("../controllers/partnerDocuments.controller");
 const adminHealth = require("../controllers/adminHealth.controller");
+const appMedia = require("../controllers/appMedia.controller");
+const { mediaUpload } = require("../middleware/mediaUpload.middleware");
 
 const router = express.Router();
 
@@ -69,6 +71,16 @@ router.get("/categories", adminCategories.listCategories);
 router.patch("/categories/:id", staff, adminCategories.updateCategory);
 router.post("/categories/:id/merge", staff, adminCategories.mergeCategories);
 router.get("/items", adminCategories.listItems);
+
+// Customer-app media (2026-12-08): dish slideshow (videos + photos, max 8 per dish) and the one "making of your food" video.
+// Reads: every admin role; writes: staff (super_admin, ops). The role guard runs before the upload is parsed.
+router.get("/items/:id/media", appMedia.listItemMediaAdmin);
+router.post("/items/:id/media", staff, mediaUpload({ field: "file", maxBytes: appMedia.ITEM_FILE_MAX_BYTES }), appMedia.addItemMedia);
+router.put("/items/:id/media/order", staff, appMedia.reorderItemMedia);
+router.delete("/items/:id/media/:mediaId", staff, appMedia.deleteItemMedia);
+router.get("/app-media/making-video", appMedia.getMakingVideoAdmin);
+router.post("/app-media/making-video", staff, mediaUpload({ field: "video", maxBytes: appMedia.MAKING_VIDEO_MAX_BYTES }), appMedia.setMakingVideo);
+router.delete("/app-media/making-video", staff, appMedia.deleteMakingVideo);
 
 // Customer complaints: every role may read AND resolve (support works this queue), so the guard is explicit rather than omitted.
 const everyRole = requireRole("super_admin", "ops", "support");

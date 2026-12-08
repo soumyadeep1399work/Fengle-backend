@@ -40,6 +40,7 @@ router.get("/downloads", require("../controllers/kitchenEarnings.controller").do
 router.get("/support/contact", require("../controllers/partnerSupport.controller").getContact); // public (the login screen shows it); before /support, which needs a customer token
 router.use("/support", require("./support.routes")); // customer complaints with a reference number
 router.get("/onboarding-slides", require("../controllers/onboardingSlides.controller").listPublic); // public: the Customer app's intro slides, shown before login
+router.get("/app-media/making-video", require("../controllers/appMedia.controller").getMakingVideoPublic); // public: the "making of your food" video (one for every order)
 router.get("/app-notice", require("../controllers/appNotices.controller").getLive); // public: the Customer app's popup notice (newest live one or null)
 router.use("/partner", partnerDocumentRoutes); // partner.fengle.in document portal
 

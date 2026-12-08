@@ -27,6 +27,20 @@ async function getMyProfile(req, res) {
 }
 
 /**
+ * A customer's name (2026-12-08: the Customer app makes it compulsory after login). Trimmed, inner spaces collapsed, 2-60 characters,
+ * letters of any script (Bengali, Hindi... with their vowel signs), spaces and . ' - only, at least 2 letters. Returns the cleaned name
+ * or null. POST /orders does NOT require a name yet (installed v8 apps have no name screen).
+ */
+function cleanName(raw) {
+  if (typeof raw !== "string") return null;
+  const name = raw.normalize("NFC").trim().replace(/\s+/g, " ");
+  if (name.length < 2 || name.length > 60) return null;
+  if (!/^[\p{L}\p{M}‌‍ .'’-]+$/u.test(name)) return null; // ZWNJ / ZWJ occur inside Indic-script names
+  if ((name.match(/\p{L}/gu) || []).length < 2) return null;
+  return name;
+}
+
+/**
  * PATCH /profile/me
  * body: any of { name, email, photo_url }
  * Phone is intentionally not editable here — it's the OTP login identity.
@@ -34,7 +48,11 @@ async function getMyProfile(req, res) {
 async function updateMyProfile(req, res) {
   const { name, email, photo_url } = req.body;
   const updates = {};
-  if (name != null) updates.name = name;
+  if (name != null) {
+    const clean = cleanName(name);
+    if (!clean) return res.status(422).json({ error: "Please enter your name (2 to 60 letters; spaces, dots, apostrophes and hyphens are allowed)", code: "name_invalid" });
+    updates.name = clean;
+  }
   if (email != null) updates.email = email;
   if (photo_url != null) updates.photo_url = photo_url;
 
@@ -167,4 +185,5 @@ async function acceptAgreement(req, res) {
   res.json({ agreementAcceptedAt: acceptedAt.toISOString() });
 }
 
-module.exports = { getMyProfile, updateMyProfile, requestPhoneChange, verifyPhoneChange, updatePreferences, setDefaultAddress, acceptAgreement };
+module.exports = {
+  cleanName, getMyProfile, updateMyProfile, requestPhoneChange, verifyPhoneChange, updatePreferences, setDefaultAddress, acceptAgreement };

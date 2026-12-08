@@ -7774,6 +7774,119 @@ async function main() {
     }
   }
 
+  console.log("\n--- Test 86: Customer-app media (making-of video, dish slideshow), name rule, GET /orders/active ---");
+  {
+    const http = require("http");
+    const fsp = require("fs").promises;
+    const pathM = require("path");
+    const sharpM = require("sharp");
+    const bcrypt = require("bcrypt");
+    const { signToken } = require("./src/utils/jwt");
+    const storage = require("./src/services/storage.service");
+    const { TMP_DIR } = require("./src/middleware/mediaUpload.middleware");
+    const savedBucket = process.env.AWS_S3_BUCKET;
+    delete process.env.AWS_S3_BUCKET; // local disk, never the real bucket
+    const app = require("./src/app");
+    const server = await new Promise((resolve) => { const s = http.createServer(app).listen(0, () => resolve(s)); });
+    const base = `http://127.0.0.1:${server.address().port}/api/v1`;
+    const call = async (who, method, p, body) => {
+      const isForm = body instanceof FormData;
+      const r = await fetch(base + p, { method, headers: { ...(who ? { Authorization: `Bearer ${who.token}` } : {}), ...(body !== undefined && !isForm ? { "Content-Type": "application/json" } : {}) }, body: body === undefined ? undefined : isForm ? body : JSON.stringify(body) });
+      const text = await r.text();
+      let json = null; try { json = JSON.parse(text); } catch { /* none */ }
+      return { status: r.status, body: json, text, headers: r.headers };
+    };
+    const form = (field, buf, name, poster) => { const f = new FormData(); f.append(field, new Blob([buf]), name); if (poster) f.append("poster", new Blob([poster]), "p.png"); return f; };
+    const mp4 = (n = 200) => Buffer.concat([Buffer.from([0, 0, 0, 0x20]), Buffer.from("ftypisom"), Buffer.alloc(n)]);
+    const mov = Buffer.concat([Buffer.from([0, 0, 0, 0x14]), Buffer.from("ftypqt  "), Buffer.alloc(100)]);
+    const png = await sharpM({ create: { width: 40, height: 30, channels: 3, background: "#d99a1f" } }).png().toBuffer();
+    const onDisk = async (url) => { const m = /\/uploads\/(media\/[^?]+)$/.exec(url || ""); if (!m) return false; try { await fsp.access(pathM.join(storage.UPLOAD_DIR, m[1])); return true; } catch { return false; } };
+    try {
+      const hash = await bcrypt.hash("a-long-password-1", 4);
+      const mk = async (role) => { const [id] = await db("admins").insert({ name: `media ${role}`, email: `${role}@media.test`, password_hash: hash, role }); return { id, token: signToken({ id, type: "admin" }) }; };
+      const SA = await mk("super_admin"), OPS = await mk("ops"), SUP = await mk("support");
+      const [cid] = await db("users").insert({ name: null, phone: "8000086001" });
+      const C = { token: signToken({ id: cid, type: "customer" }) };
+
+      // ---- C) name rule
+      let r = await call(C, "PATCH", "/profile/me", { name: "  Soumya    De " });
+      check("PATCH /profile/me trims and collapses the name", r.status === 200 && r.body.profile.name === "Soumya De");
+      r = await call(C, "PATCH", "/profile/me", { name: "সৌম্যদীপ দে" });
+      check("a Bengali name is accepted", r.status === 200 && r.body.profile.name === "সৌম্যদীপ দে");
+      const bad = await Promise.all(["A", "Test123", " .. ", "x".repeat(61), "Robert'); DROP", 42].map((name) => call(C, "PATCH", "/profile/me", { name })));
+      check("too short, digits, punctuation only, too long, symbols, not text -> 422 name_invalid; the name is unchanged", bad.every((b) => b.status === 422 && b.body.code === "name_invalid") && (await db("users").where({ id: cid }).first()).name === "সৌম্যদীপ দে");
+      r = await call(C, "PATCH", "/profile/me", { email: "media86@test.in" });
+      check("an update without a name still works", r.status === 200 && r.body.profile.email === "media86@test.in");
+
+      // ---- D) GET /orders/active
+      const [kid] = await db("restaurants").insert({ name: "Media Kitchen", phone: "8700086001", address: "Media Rd", lat: 26.1, lng: 91.1, radius_km: 5, status: "active" });
+      const mkOrder = async (f) => (await db("orders").insert({ customer_id: cid, restaurant_id: kid, delivery_address: "A", delivery_lat: 26.1, delivery_lng: 91.1, item_total: 100, grand_total: 100, payment_method: "cod", status: "accepted", ...f }))[0];
+      const oActive = await mkOrder({}), oOnTheWay = await mkOrder({ status: "on_the_way", payment_method: "upi", payment_status: "paid" });
+      await mkOrder({ status: "delivered", restaurant_rating_skipped: true }); await mkOrder({ status: "cancelled" }); await mkOrder({ status: "placed", payment_method: "upi", payment_status: "pending" });
+      r = await call(C, "GET", "/orders/active");
+      const all = await call(C, "GET", "/orders");
+      check("GET /orders/active lists only orders still in progress (not delivered, cancelled or unpaid online), newest first", r.status === 200 && r.body.orders.map((o) => o.id).join() === [oOnTheWay, oActive].join());
+      check("... in the same shape as GET /orders (items, categories, source_refunds)", Object.keys(r.body.orders[0]).sort().join() === Object.keys(all.body.orders.find((o) => o.id === oOnTheWay)).sort().join());
+      check("GET /orders/active is customer-only", (await call({ token: signToken({ id: 1, type: "rider" }) }, "GET", "/orders/active")).status === 403);
+
+      // ---- A) making-of video
+      r = await call(null, "GET", "/app-media/making-video");
+      check("public GET /app-media/making-video -> { video: null } before one is set, cacheable", r.status === 200 && r.body.video === null && /public/.test(r.headers.get("cache-control") || ""));
+      check("support can't set it (403); no token 401", (await call(SUP, "POST", "/admin/app-media/making-video", form("video", mp4(), "a.mp4"))).status === 403 && (await call(null, "POST", "/admin/app-media/making-video", form("video", mp4(), "a.mp4"))).status === 401);
+      check("a QuickTime .mov or a picture is refused: 400 not_mp4", (await call(OPS, "POST", "/admin/app-media/making-video", form("video", mov, "a.mov"))).body.code === "not_mp4" && (await call(OPS, "POST", "/admin/app-media/making-video", form("video", png, "a.mp4"))).body.code === "not_mp4");
+      check("no file -> 400; a file in the wrong field -> 400", (await call(OPS, "POST", "/admin/app-media/making-video", new FormData())).status === 400 && (await call(OPS, "POST", "/admin/app-media/making-video", form("file", mp4(), "a.mp4"))).status === 400);
+      const big = await call(OPS, "POST", "/admin/app-media/making-video", form("video", mp4(30 * 1024 * 1024), "big.mp4"));
+      check("over 30 MB -> 413 file_too_large", big.status === 413 && big.body.code === "file_too_large");
+      const v1 = await call(OPS, "POST", "/admin/app-media/making-video", form("video", mp4(), "a.mp4", png));
+      check("ops sets it: 201 { video: { url (.mp4), poster_url (.webp), size_bytes, updated_at } }, both files stored", v1.status === 201 && /\/uploads\/media\/[0-9a-f-]{36}\.mp4$/.test(v1.body.video.url) && /\.webp$/.test(v1.body.video.poster_url) && v1.body.video.size_bytes === 212 && !!v1.body.video.updated_at && (await onDisk(v1.body.video.url)) && (await onDisk(v1.body.video.poster_url)));
+      r = await call(null, "GET", "/app-media/making-video");
+      check("the customer read returns { url, poster_url, updated_at } and nothing else", r.body.video.url === v1.body.video.url && Object.keys(r.body.video).sort().join() === "poster_url,updated_at,url");
+      const v2 = await call(SA, "POST", "/admin/app-media/making-video", form("video", mp4(300), "b.mp4"));
+      await new Promise((res) => setTimeout(res, 80));
+      check("replacing it stores a NEW key (no stale cache) and removes the old video and poster; no poster now", v2.status === 201 && v2.body.video.url !== v1.body.video.url && v2.body.video.poster_url === null && !(await onDisk(v1.body.video.url)) && !(await onDisk(v1.body.video.poster_url)));
+      check("admin GET shows the current one", (await call(SUP, "GET", "/admin/app-media/making-video")).body.video.url === v2.body.video.url);
+      r = await call(OPS, "DELETE", "/admin/app-media/making-video");
+      await new Promise((res) => setTimeout(res, 80));
+      check("DELETE -> { video: null }, the file removed, the public read is null again; deleting again is fine", r.status === 200 && r.body.video === null && !(await onDisk(v2.body.video.url)) && (await call(null, "GET", "/app-media/making-video")).body.video === null && (await call(OPS, "DELETE", "/admin/app-media/making-video")).status === 200);
+
+      // ---- B) dish slideshow
+      const [catId] = await db("categories").insert({ name: "Media Test Category", is_active: true });
+      const mkItem = async (f = {}) => (await db("items").insert({ category_id: catId, name: "Media Fish Curry", price: 150, created_by_type: "admin", ...f }))[0];
+      const it = await mkItem(), twin = await mkItem({ name: " media fish curry " }), hidden = await mkItem({ name: "Hidden Dish", is_active: false });
+      check("admin list: unknown dish 404, a dish with none -> []", (await call(SUP, "GET", "/admin/items/999999/media")).status === 404 && (await call(SUP, "GET", `/admin/items/${it}/media`)).body.media.length === 0);
+      const photo = await call(OPS, "POST", `/admin/items/${it}/media`, form("file", png, "p.png"));
+      check("a photo -> 201 kind photo, converted to WebP", photo.status === 201 && photo.body.media.kind === "photo" && /\.webp$/.test(photo.body.media.url) && photo.body.media.poster_url === null && photo.body.media.sort_order === 0 && (await onDisk(photo.body.media.url)));
+      const vid = await call(OPS, "POST", `/admin/items/${it}/media`, form("file", mp4(), "v.mp4", png));
+      check("a video with a poster -> 201 kind video, sort_order 1", vid.status === 201 && vid.body.media.kind === "video" && /\.mp4$/.test(vid.body.media.url) && /\.webp$/.test(vid.body.media.poster_url) && vid.body.media.sort_order === 1);
+      check("a text file -> 400 unsupported_file; a .mov -> 400; support -> 403", (await call(OPS, "POST", `/admin/items/${it}/media`, form("file", Buffer.from("hello there, not a picture"), "x.txt"))).body.code === "unsupported_file" && (await call(OPS, "POST", `/admin/items/${it}/media`, form("file", mov, "x.mov"))).status === 400 && (await call(SUP, "POST", `/admin/items/${it}/media`, form("file", png, "p.png"))).status === 403);
+      check("a dish video over 15 MB -> 413", (await call(OPS, "POST", `/admin/items/${it}/media`, form("file", mp4(15 * 1024 * 1024), "big.mp4"))).status === 413);
+      check("a photo over 5 MB -> 413", (await call(OPS, "POST", `/admin/items/${it}/media`, form("file", Buffer.concat([png, Buffer.alloc(5 * 1024 * 1024)]), "big.png"))).status === 413);
+      for (let i = 0; i < 6; i++) await call(SA, "POST", `/admin/items/${it}/media`, form("file", png, "p.png"));
+      const ninth = await call(SA, "POST", `/admin/items/${it}/media`, form("file", png, "p.png"));
+      check("at most 8 per dish: the 9th -> 409 media_limit", ninth.status === 409 && ninth.body.code === "media_limit" && (await db("item_media").where({ item_id: it }).count({ n: "*" }).first()).n === 8);
+      let pub = await call(null, "GET", `/items/${it}/media`);
+      check("public GET /items/:id/media: { media: [{ id, kind, url, poster_url }] } in order, cacheable", pub.status === 200 && pub.body.media.length === 8 && pub.body.media[0].id === photo.body.media.id && pub.body.media[1].id === vid.body.media.id && Object.keys(pub.body.media[1]).sort().join() === "id,kind,poster_url,url" && /public/.test(pub.headers.get("cache-control") || ""));
+      const ids = pub.body.media.map((m) => m.id);
+      check("reorder must list every id exactly once (missing, duplicate, foreign -> 400 ids_mismatch)", (await call(OPS, "PUT", `/admin/items/${it}/media/order`, { ids: ids.slice(1) })).body.code === "ids_mismatch" && (await call(OPS, "PUT", `/admin/items/${it}/media/order`, { ids: [ids[0], ...ids.slice(0, 7)] })).status === 400 && (await call(OPS, "PUT", `/admin/items/${it}/media/order`, { ids: [999999, ...ids.slice(1)] })).status === 400);
+      r = await call(OPS, "PUT", `/admin/items/${it}/media/order`, { ids: [...ids].reverse() });
+      pub = await call(null, "GET", `/items/${it}/media`);
+      check("reorder -> the new order everywhere", r.status === 200 && r.body.media[0].id === ids[7] && pub.body.media.map((m) => m.id).join() === [...ids].reverse().join());
+      check("the same dish entered twice in the category: the twin row shows this slideshow", (await call(null, "GET", `/items/${twin}/media`)).body.media.length === 8);
+      check("a hidden dish or an unknown id -> 404", (await call(null, "GET", `/items/${hidden}/media`)).status === 404 && (await call(null, "GET", "/items/999999/media")).status === 404);
+      check("deleting someone else's media id under this dish -> 404", (await call(OPS, "DELETE", `/admin/items/${twin}/media/${vid.body.media.id}`)).status === 404);
+      r = await call(OPS, "DELETE", `/admin/items/${it}/media/${vid.body.media.id}`);
+      await new Promise((res) => setTimeout(res, 80));
+      check("delete -> gone from the list, video and poster files removed", r.status === 200 && r.body.deleted === true && (await call(null, "GET", `/items/${it}/media`)).body.media.length === 7 && !(await onDisk(vid.body.media.url)) && !(await onDisk(vid.body.media.poster_url)));
+      check("storage refuses to delete anything outside media/ (no path tricks)", (await storage.deletePublicMedia("../.env")) === false && (await storage.deletePublicMedia("media/../../x.mp4")) === false);
+      await new Promise((res) => setTimeout(res, 80));
+      check("no upload temp files are left behind (successes, refusals and 413s)", (await fsp.readdir(TMP_DIR)).filter((f) => f.endsWith(".part")).length === 0);
+    } finally {
+      if (savedBucket !== undefined) process.env.AWS_S3_BUCKET = savedBucket;
+      await db("admins").where("email", "like", "%@media.test").delete();
+      await new Promise((resolve) => server.close(resolve));
+    }
+  }
+
   console.log(`\n=== ${pass} passed, ${fail} failed ===`);
   process.exit(fail > 0 ? 1 : 0);
 }

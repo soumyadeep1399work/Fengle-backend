@@ -1204,16 +1204,25 @@ async function reorder(req, res) {
   return placeOrder(req, res);
 }
 
+/** GET /orders/active — the same rows and shape as GET /orders, only orders not yet delivered or cancelled. */
+function listMyActiveOrders(req, res) {
+  req.activeOnly = true;
+  return listMyOrders(req, res);
+}
+
 async function listMyOrders(req, res) {
   const { id: actorId, type } = req.auth;
   const columnByType = { customer: "customer_id", restaurant: "restaurant_id", rider: "rider_id" };
   const column = columnByType[type];
   if (!column) return res.status(403).json({ error: "Not applicable for this account type" });
 
-  let query = db("orders").where({ [column]: actorId }).orderBy("created_at", "desc");
+  let query = db("orders").where({ [column]: actorId }).orderBy([{ column: "created_at", order: "desc" }, { column: "id", order: "desc" }]);
 
   // Orders cancelled because the payment was never completed are not real orders: keep them out of a customer's history.
   if (type === "customer") query = query.andWhere((qb) => qb.whereNull("cancel_reason").orWhere("cancel_reason", "!=", UNPAID_REASON));
+  // GET /orders/active (customer): only orders still in progress, for the Customer app's Home bar (cheap to poll). An unpaid online
+  // order is not "in progress": the customer hasn't finished paying.
+  if (req.activeOnly) query = query.whereNotIn("status", ["delivered", "cancelled"]).andWhere((qb) => qb.where("payment_status", "paid").orWhere("payment_method", "cod"));
 
   // Restaurants should only see paid orders (or COD, which needs no upfront payment).
   if (type === "restaurant") {
@@ -1339,5 +1348,6 @@ module.exports = {
   getOrderInvoicePdf,
   reorder,
   listMyOrders,
+  listMyActiveOrders,
   scrubDeliveryOtp,
 };

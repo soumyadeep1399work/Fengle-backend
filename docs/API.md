@@ -52,7 +52,7 @@ So live tracking can be tested without moving: `POST /dev/orders/:id/ride` moves
 | Method | Path | Body | Notes |
 |---|---|---|---|
 | GET | `/profile/me` | — | → `{ profile: { id, name, phone, email, photo_url, veg_only, wallet_balance, notification_prefs, agreementRequired } }`. |
-| PATCH | `/profile/me` | any of `{ name, email, photo_url }` | Phone isn't editable (it's the login identity). |
+| PATCH | `/profile/me` | any of `{ name, email, photo_url }` | Phone isn't editable (it's the login identity). **`name` (2026-12-08):** trimmed, inner spaces collapsed, 2-60 characters, letters of any script (with their vowel signs / joiners), spaces and `. ' -` only, at least 2 letters; otherwise **422 `{ error, code: "name_invalid" }`** and nothing is saved. The Customer app requires a name after login; `POST /orders` does NOT check it yet (installed v8 apps have no name screen). |
 | PATCH | `/profile/preferences` | `{ veg_only }` | Cross-device veg-only sync. |
 | PATCH | `/profile/default-address` | `{ address_id }` | Sets the default; returns the full address list. Equivalent to `PATCH /addresses/:id {is_default:true}`. |
 | POST | `/profile/accept-agreement` | `{ agreement_version }` | The Customer app's one-time T&C popup — see "Customer app T&C popup" below. **Not** the restaurant/rider agreement feature; no file upload here. |
@@ -116,6 +116,7 @@ Every correctly-signed event gets 200 (`{ received, handled, result? }`) so Razo
 | Method | Path | Auth | Body | Notes |
 |---|---|---|---|---|
 | POST | `/orders` | customer | `{ items: [{item_id, quantity}], delivery_lat, delivery_lng, delivery_address, payment_method, coupon_code? }` | `payment_method` ∈ `upi`\|`card`\|`netbanking`\|`cod`\|`wallet`. Max 2 categories, min ₹50. **403 `{ error, blocking_order_id }` if the customer has an unresolved kitchen-rating gate** (see below). Routes to nearest capable restaurant; if no single restaurant serves a 2-category cart it splits into two orders (`{ message, orders: [...] }`) — **a coupon is never applied to a split order** (message says so); 409 if nothing can fulfil it. GST is `cgst_amount`+`sgst_amount` (2.5%+2.5% of `item_total`), included in `grand_total`. An invalid/expired/ineligible/limit-exceeded `coupon_code` never blocks placement — the order object gains `couponError` (a reason string) and simply isn't discounted; a valid one sets `coupon_id`/`coupon_code`/`coupon_discount_amount` and nets the discount into `grand_total`. See "Coupons" below. `wallet` debits the full amount immediately and marks it paid (402 + auto-cancel if balance is short); `cod` skips payment; others return a `payment` object. |
+| GET | `/orders/active` | customer | — | (2026-12-08) Same rows and shape as `GET /orders`, only orders still in progress: status not `delivered`/`cancelled`, and paid or COD (an unpaid online order isn't in progress). Newest first. For the Home screen's order bar. |
 | POST | `/orders/:id/confirm-payment` | customer | `{ razorpay_payment_id, razorpay_signature }` | Signature verification auto-succeeds in dev stub. |
 | POST | `/orders/:id/cancel` | customer | — | **Buffer-window rule (policy 2026-09-18):** only while status is `placed` (restaurant hasn't accepted) **and** within `ORDER_CANCEL_BUFFER_SECONDS` (default **60**, confirmed) of placing; else 409. Drive the countdown from `cancellable_until` (see below), not a client clock. Refunds to wallet if already paid. |
 | POST | `/orders/:id/rate-rider` | customer | `{ rating: 1–5, comment? }` | Only after delivery. A comment is never required server-side (the "prompt when ≤2" is UX only). |
@@ -597,6 +598,31 @@ The kitchen equivalent, so admins can pay the vendor-cost settlement. Same secre
 - **Store**: `restaurant_bank_accounts` (one current account per kitchen) + `restaurant_bank_account_history` (append-only, last-4s only). Same `BANK_DATA_KEY`, no plaintext fallback (503 `bank_details_unavailable`).
 - **Kitchen** (restaurant token, **behind the verification gate** — unlike `GET /restaurants/me`, this route is not `allowUnverified`): `PUT /restaurants/me/bank-account { account_holder_name, account_number, ifsc, bank_name?, upi_id? }` → **200 `{ restaurant }`** (exactly the `GET /restaurants/me` shape). `GET /restaurants/me` carries `bank_account: null | { account_holder_name, account_number_last4, ifsc, bank_name, upi_id, updated_at }` — masked, never the full number. Identical resubmit = 200, no history row. **Changing an existing account** writes a history row and pushes the kitchen ("Payout account updated", `data.type: "bank_account_updated"`).
 - **Admin**: `GET /admin/restaurants/:id` gains `bank_account` (full `account_number` for **super_admin and ops**, masked for **support**; `account_number_unavailable: true` when it can't be decrypted) and `bank_account_history[]` (newest first: `{ id, action, changed_by, before, after, created_at }`, last-4s only). `GET /admin/restaurants` rows gain `has_bank_account`. Admin reads are not audited.
+
+## Customer-app media: making-of video and dish slideshows (added 2026-12-08)
+
+Files go to the PUBLIC bucket (like dish photos) under a new random key per upload (`media/<uuid>.mp4|webp`), served with `Cache-Control: public, max-age=31536000, immutable`, so a phone or CDN never shows a stale file. Videos are stored as sent: **MP4 only** (checked by the file's bytes; QuickTime `.mov` is refused); there is no transcoding on the server, so compress before uploading (720p, ~2-4 MB for 15-20 s is plenty for a phone). Photos and posters go through the WebP pipeline (full-screen size). Uploads are streamed to a temp folder on disk, never memory. Replaced/deleted files are removed from the bucket best-effort (needs `s3:DeleteObject` on `media/*` for the server's role; without it they just stay). Reads: every admin role; writes: `super_admin` + `ops`. No kitchen identity anywhere (dishes are shared catalog rows). Tables `app_media`, `item_media` (mig 69).
+
+**Making-of video (one for every order)**
+
+| Method | Path | Notes |
+|---|---|---|
+| GET | `/app-media/making-video` | Public, no auth, `Cache-Control: public, max-age=300`. `{ video: { url, poster_url, updated_at } \| null }`. The app plays it while the order is being prepared (until `ready_at`), then its drawn animation until pickup, then the map. |
+| GET | `/admin/app-media/making-video` | `{ video: { url, poster_url, size_bytes, updated_at, updated_by_admin_id } \| null }` |
+| POST | `/admin/app-media/making-video` | multipart: `video` (MP4, **max 30 MB**) + optional `poster` (JPEG/PNG/WebP, max 5 MB). Replaces the current one. **201** `{ video }`. 400 no file / wrong field, `{ code: "not_mp4" }`, `{ code: "not_an_image" }` (poster); 413 `{ code: "file_too_large" }`. |
+| DELETE | `/admin/app-media/making-video` | `{ video: null }` (idempotent). |
+
+**Dish slideshow (videos + photos, max 8 per dish)**
+
+| Method | Path | Notes |
+|---|---|---|
+| GET | `/items/:id/media` | Public, `Cache-Control: public, max-age=300`. `{ media: [{ id, kind: "video"\|"photo", url, poster_url }] }` in slideshow order (`[]` when none). 404 for an unknown, inactive or not-yet-priced dish. When this dish row has none, the slideshow of a same-named dish in the same category is used (the catalog may show either row of a dish entered twice). Category/search/deals lists are unchanged (no media fields): fetch this when the dish sheet opens. |
+| GET | `/admin/items/:id/media` | `{ media: [{ id, item_id, kind, url, poster_url, size_bytes, sort_order, created_at }] }`; 404 unknown dish. |
+| POST | `/admin/items/:id/media` | multipart `file`: an MP4 (**max 15 MB**, optional `poster` image) or a photo (JPEG/PNG/WebP, **max 5 MB**, stored as WebP). Added at the end. **201** `{ media }`. 400 `{ code: "unsupported_file" \| "not_an_image" }`; 409 `{ code: "media_limit" }` (8 already); 413 `{ code: "file_too_large" }`; 404 unknown dish. |
+| PUT | `/admin/items/:id/media/order` | `{ ids: [...] }` = every media id of the dish exactly once, in the new order → `{ media }` (admin shape). 400 `{ code: "ids_mismatch" }`. |
+| DELETE | `/admin/items/:id/media/:mediaId` | `{ deleted: true }`; 404 when the id isn't this dish's. |
+
+Proxy limits: live Apache 2.4.66 has no body limit below 1 GB; staging nginx `client_max_body_size` is 35m (`deploy/staging/nginx-staging-api.conf`).
 
 ## Delivery availability: riders online + waiting orders (added 2026-10-30)
 

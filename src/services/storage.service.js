@@ -216,7 +216,71 @@ async function getS3Object(bucket, key) {
   return Buffer.concat(chunks);
 }
 
+/**
+ * MP4 by its leading bytes: an ISO base media file starts with a box whose type (bytes 4-8) is "ftyp". QuickTime (.mov, brand "qt  ")
+ * is refused: Android's player can't be relied on for it. Returns "mp4" or null.
+ */
+function detectVideoType(buf) {
+  if (!Buffer.isBuffer(buf) || buf.length < 12) return null;
+  if (buf.subarray(4, 8).toString("latin1") !== "ftyp") return null;
+  if (buf.subarray(8, 12).toString("latin1") === "qt  ") return null;
+  return "mp4";
+}
+
+const MEDIA_CONTENT_TYPE = { ...CONTENT_TYPE, mp4: "video/mp4" };
+const MEDIA_CACHE_CONTROL = "public, max-age=31536000, immutable"; // every upload gets a NEW key, so a cached copy is never stale
+
+/**
+ * Saves a Customer-app media file (making-of video, dish slideshow video / photo / poster) to the PUBLIC bucket under a new random
+ * key "media/<uuid>.<ext>". `source` is a Buffer or a path to a file on disk (videos are streamed from the upload's temp file, never
+ * held in memory). Returns { key, url } in S3 mode, { key, publicPath } on disk (dev).
+ */
+async function savePublicMedia(source, ext) {
+  const key = `media/${crypto.randomUUID()}.${ext}`;
+  const bucket = process.env.AWS_S3_BUCKET;
+  if (bucket) {
+    const { PutObjectCommand } = require("@aws-sdk/client-s3");
+    const isPath = typeof source === "string";
+    await getS3Client().send(new PutObjectCommand({
+      Bucket: bucket, Key: key,
+      Body: isPath ? fs.createReadStream(source) : source,
+      ContentLength: isPath ? (await fs.promises.stat(source)).size : source.length,
+      ContentType: MEDIA_CONTENT_TYPE[ext] || "application/octet-stream",
+      CacheControl: MEDIA_CACHE_CONTROL,
+    }));
+    const region = process.env.AWS_REGION || "ap-south-1";
+    return { key, url: `https://${bucket}.s3.${region}.amazonaws.com/${key}` };
+  }
+  const dest = path.join(UPLOAD_DIR, key);
+  await fs.promises.mkdir(path.dirname(dest), { recursive: true });
+  if (typeof source === "string") await fs.promises.copyFile(source, dest, fs.constants.COPYFILE_EXCL);
+  else await fs.promises.writeFile(dest, source, { flag: "wx" });
+  return { key, publicPath: `/uploads/${key}` };
+}
+
+/**
+ * Best-effort removal of a file savePublicMedia stored. Never throws: a file left behind costs a little storage, a failed delete must
+ * not fail the admin's request. (The EC2 instance role may not have s3:DeleteObject; then the object simply stays.) Returns true when
+ * it was removed.
+ */
+async function deletePublicMedia(key) {
+  if (!key || !/^media\/[0-9a-f-]{36}\.(mp4|webp|jpg|png)$/.test(key)) return false;
+  try {
+    const bucket = process.env.AWS_S3_BUCKET;
+    if (bucket) {
+      const { DeleteObjectCommand } = require("@aws-sdk/client-s3");
+      await getS3Client().send(new DeleteObjectCommand({ Bucket: bucket, Key: key }));
+    } else {
+      await fs.promises.unlink(path.join(UPLOAD_DIR, key));
+    }
+    return true;
+  } catch (err) {
+    console.warn(`[media] could not delete ${key}: ${err && (err.name || err.code || err.message)}`);
+    return false;
+  }
+}
+
 module.exports = {
   UPLOAD_DIR, detectImageType, saveImage, saveAgreementSelfie, readAgreementSelfie, getS3Client, getS3Object, isMissingKeyError,
-  detectDocumentType, savePartnerDocument, readPartnerDocument,
+  detectDocumentType, savePartnerDocument, readPartnerDocument, detectVideoType, savePublicMedia, deletePublicMedia,
 };

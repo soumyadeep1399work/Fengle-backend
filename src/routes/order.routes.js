@@ -34,6 +34,7 @@ router.post("/:id/delivered", requireAuth(["rider"]), orders.markDelivered);
 
 // Shared reads
 router.get("/", requireAuth(["customer", "restaurant", "rider"]), orders.listMyOrders);
+router.get("/active", requireAuth(["customer"]), orders.listMyActiveOrders); // Home bar: orders still in progress (before /:id)
 router.get("/:id/status", requireAuth(["customer", "restaurant", "rider", "admin"]), orders.getOrderStatus);
 router.get("/:id", requireAuth(["customer", "restaurant", "rider", "admin"]), orders.getOrder);
 
