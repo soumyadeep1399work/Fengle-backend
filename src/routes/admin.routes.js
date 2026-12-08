@@ -47,6 +47,7 @@ router.get("/orders/:id", adminOrders.getOrder);
 router.post("/orders/:id/cancel", adminOrders.cancelOrder);
 router.post("/orders/:id/reassign-rider", staff, adminOrders.reassignRider);
 router.post("/orders/:id/mark-delivered", staff, adminOrders.markDelivered);
+router.post("/orders/:id/refund-to-source", superOnly, adminOrders.refundToSource); // money back to the original UPI / card (Razorpay)
 
 // Riders
 router.get("/riders", adminController.listRiders);

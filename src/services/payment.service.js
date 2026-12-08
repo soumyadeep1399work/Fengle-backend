@@ -116,4 +116,30 @@ const isWebStoreRequest = (req) => {
 /** Is online payment offered to THIS request: always for the web store, otherwise whatever the master switch says. */
 const onlinePaymentsEnabledFor = (req) => isWebStoreRequest(req) || onlinePaymentsEnabled();
 
-module.exports = { createPaymentOrder, verifyPaymentSignature, verifyWebhookSignature, isConfigured, getPublicKeyId, onlinePaymentsEnabled, onlinePaymentsEnabledFor, isWebStoreRequest, onlinePaymentsMessage };
+/**
+ * Refunds (2026-12-08, refund to the original payment method). Both need real keys (no dev stub: nothing may pretend money went back).
+ * The razorpay SDK rejects with { statusCode, error: { code, description } } when Razorpay answered, and with anything else (a TypeError from
+ * its error normalizer, or our timeout) when it did not: callers tell "Razorpay said no" from "we don't know" by `statusCode`.
+ */
+const REFUND_TIMEOUT_MS = 20000;
+function withTimeout(promise, ms) {
+  let timer;
+  return Promise.race([promise, new Promise((_, reject) => { timer = setTimeout(() => reject(new Error("razorpay_timeout")), ms); })])
+    .finally(() => clearTimeout(timer));
+}
+
+/** The payment as Razorpay has it: { id, amount (paise), amount_refunded (paise), status, method, order_id }. */
+async function fetchPayment(paymentId) {
+  const client = getClient();
+  if (!client) throw new Error("Razorpay is not configured");
+  return withTimeout(client.payments.fetch(paymentId), REFUND_TIMEOUT_MS);
+}
+
+/** Starts a refund of `amountRupees` on a captured payment: { id, status, amount, ... } from Razorpay. */
+async function refundPayment(paymentId, amountRupees, { receipt, notes } = {}) {
+  const client = getClient();
+  if (!client) throw new Error("Razorpay is not configured");
+  return withTimeout(client.payments.refund(paymentId, { amount: Math.round(Number(amountRupees) * 100), speed: "normal", receipt, notes }), REFUND_TIMEOUT_MS);
+}
+
+module.exports = { fetchPayment, refundPayment, createPaymentOrder, verifyPaymentSignature, verifyWebhookSignature, isConfigured, getPublicKeyId, onlinePaymentsEnabled, onlinePaymentsEnabledFor, isWebStoreRequest, onlinePaymentsMessage };

@@ -3,6 +3,7 @@ const { presentLinePortion } = require("../utils/portion");
 const riderPay = require("../services/riderPay.service");
 const { stripInternalLineFields } = require("../utils/orderPrivacy");
 const refunds = require("../services/refunds.service");
+const sourceRefunds = require("../services/sourceRefunds.service");
 const { paginationParams } = require("../utils/pagination");
 const { scrubDeliveryOtp, completeDelivery, codAmountError } = require("./order.controller");
 const { partnerMeetsDocuments } = require("../services/partnerDocuments.service");
@@ -141,7 +142,23 @@ async function getOrder(req, res) {
   const visibleItems = isSupport ? items.map(stripInternalLineFields) : items.map((l) => ({ ...l, vendor_cost: l.vendor_cost == null ? null : Number(l.vendor_cost) }));
   if (isSupport) { delete safeOrder.restaurant_payable; delete safeOrder.payable_estimated; }
 
-  res.json({ order: safeOrder, customer, restaurant, rider, items: visibleItems, wallet_ledger: walletLedger, delivered_override: await deliveredOverride(id), refunds: await refunds.forOrder(id) });
+  res.json({
+    order: safeOrder, customer, restaurant, rider, items: visibleItems, wallet_ledger: walletLedger, delivered_override: await deliveredOverride(id), refunds: await refunds.forOrder(id),
+    // Refund to the original payment method (super_admin starts it): the list with its admin details, and whether one can be started now.
+    source_refunds: (await sourceRefunds.rowsForOrder(id)).map(sourceRefunds.presentForAdmin),
+    ...(await sourceRefunds.eligibility(order)),
+  });
+}
+
+/**
+ * POST /admin/orders/:id/refund-to-source  body { amount, reason, ticket_ref }   super_admin only
+ * Sends money back to the UPI / card the order was paid with (Razorpay) and takes the same amount out of the customer's Fengle credits.
+ * 201 { refund } | 202 { refund, warning } (Razorpay didn't answer) | 400 / 404 / 409 { error, code } | 502 { error, code, refund? }.
+ * services/sourceRefunds.service.js has the rules.
+ */
+async function refundToSource(req, res) {
+  const result = await sourceRefunds.initiate(req.params.id, { id: req.auth.id }, req.body);
+  res.status(result.status).json(result.body);
 }
 
 /**
@@ -280,4 +297,4 @@ async function deliveredOverride(orderId) {
   return { by_admin_id: row.delivered_override_by_admin_id, by_admin_name: row.admin_name || null, reason: row.delivered_override_reason, at: row.delivered_override_at };
 }
 
-module.exports = { listOrders, getOrder, cancelOrder, reassignRider, markDelivered, listOrdersForOwner };
+module.exports = { listOrders, getOrder, cancelOrder, reassignRider, markDelivered, refundToSource, listOrdersForOwner };

@@ -7612,6 +7612,164 @@ async function main() {
     }
   }
 
+  console.log("\n--- Test 85: Refund to the original payment method (super admin, online orders only, credits taken back, Razorpay + webhook) ---");
+  {
+    const http = require("http");
+    const nodeCrypto = require("crypto");
+    const bcrypt = require("bcrypt");
+    const { signToken } = require("./src/utils/jwt");
+    const app = require("./src/app");
+    const payment = require("./src/services/payment.service");
+    const push = require("./src/services/push.service");
+    const refundsSvc = require("./src/services/refunds.service");
+    const webhookCtl = require("./src/controllers/razorpayWebhook.controller");
+    const server = await new Promise((resolve) => { const s = http.createServer(app).listen(0, () => resolve(s)); });
+    const base = `http://127.0.0.1:${server.address().port}/api/v1`;
+    const call = async (who, method, p, body) => {
+      const r = await fetch(base + p, { method, headers: { ...(who ? { Authorization: `Bearer ${who.token}` } : {}), ...(body !== undefined ? { "Content-Type": "application/json" } : {}) }, body: body !== undefined ? JSON.stringify(body) : undefined });
+      const text = await r.text();
+      let json = null; try { json = JSON.parse(text); } catch { /* none */ }
+      return { status: r.status, body: json, text };
+    };
+    const envKeys = ["RAZORPAY_KEY_ID", "RAZORPAY_KEY_SECRET", "RAZORPAY_WEBHOOK_SECRET"];
+    const savedEnv = Object.fromEntries(envKeys.map((k) => [k, process.env[k]]));
+    const real = { fetchPayment: payment.fetchPayment, refundPayment: payment.refundPayment, sendToOwner: push.sendToOwner, notifyLater: push.notifyLater };
+    const pushes = [];
+    push.sendToOwner = async (type, id, msg) => { pushes.push({ type, id, ...msg }); };
+    push.notifyLater = (fn) => { Promise.resolve().then(fn).catch(() => {}); };
+    const rzp = { payment: null, refundCalls: [], refundAnswer: null, fetchError: null };
+    payment.fetchPayment = async (pid) => { if (rzp.fetchError) throw rzp.fetchError; return rzp.payment; };
+    payment.refundPayment = async (pid, amount, opts) => { rzp.refundCalls.push({ pid, amount, opts }); const a = rzp.refundAnswer; if (a instanceof Error || (a && a.statusCode)) throw a; return typeof a === "function" ? a(opts) : a; };
+    process.env.RAZORPAY_KEY_ID = "rzp_test_srf"; process.env.RAZORPAY_KEY_SECRET = "srf_secret"; process.env.RAZORPAY_WEBHOOK_SECRET = "srf_webhook_secret";
+    const settle = () => new Promise((r) => setTimeout(r, 60));
+    const hook = async (payload) => {
+      const raw = Buffer.from(JSON.stringify(payload));
+      const sig = nodeCrypto.createHmac("sha256", "srf_webhook_secret").update(raw).digest("hex");
+      const res = fakeRes(); res.statusCode = 200;
+      await webhookCtl.handleWebhook({ rawBody: raw, body: payload, get: (h) => (h.toLowerCase() === "x-razorpay-signature" ? sig : undefined) }, res);
+      return res;
+    };
+    const refundEvent = (event, entity) => ({ event, payload: { refund: { entity } } });
+    try {
+      // fixtures: a customer with an online-paid (UPI) order, a cash order and a credits order
+      const [cid] = await db("users").insert({ name: "Refund Customer", phone: "8000085001", wallet_balance: 0 });
+      const [cid2] = await db("users").insert({ name: "Other Customer", phone: "8000085002", wallet_balance: 0 });
+      const [kid] = await db("restaurants").insert({ name: "SRF Kitchen", phone: "8700085001", address: "SRF Road", lat: 27.1, lng: 92.1, radius_km: 5, status: "active" });
+      const mkOrder = async (fields) => (await db("orders").insert({ customer_id: cid, restaurant_id: kid, status: "cancelled", delivery_address: "SRF Address", delivery_lat: 27.1, delivery_lng: 92.1, item_total: 400, delivery_fee: 50, grand_total: 450, payment_method: "upi", payment_status: "paid", ...fields }))[0];
+      const oUpi = await mkOrder({ razorpay_payment_id: "pay_SRF1", razorpay_order_id: "order_SRF1" });
+      const oCod = await mkOrder({ payment_method: "cod", payment_status: "pending" });
+      const oWallet = await mkOrder({ payment_method: "wallet" });
+      const ticketOf = async (customer, orderId) => { const [t] = await db("support_tickets").insert({ customer_id: customer, order_id: orderId, category: "refund", message: "I want my money back on my card please" }); const ref = `FSP-${String(t).padStart(6, "0")}`; await db("support_tickets").where({ id: t }).update({ reference: ref }); return ref; };
+      const T = await ticketOf(cid, oUpi), Tother = await ticketOf(cid2, null), TotherOrder = await ticketOf(cid, oCod);
+      const mkAdmin = async (role) => { const [id] = await db("admins").insert({ name: `SRF ${role}`, email: `${role}@srf.test`, password_hash: await bcrypt.hash("a-long-password-1", 4), role }); return { id, token: signToken({ id, type: "admin" }) }; };
+      const SA = await mkAdmin("super_admin"), OPS = await mkAdmin("ops"), SUP = await mkAdmin("support");
+      const C = { token: signToken({ id: cid, type: "customer" }) };
+      const start = (who, id, body) => call(who, "POST", `/admin/orders/${id}/refund-to-source`, body);
+      const good = { amount: 200, reason: "Customer asked for the money on the card", ticket_ref: T };
+      const balance = async () => Number((await db("users").where({ id: cid }).first()).wallet_balance);
+      rzp.payment = { id: "pay_SRF1", amount: 45000, amount_refunded: 0, status: "captured" };
+
+      // --- who may start it
+      check("ops and support get 403; no token 401", (await start(OPS, oUpi, good)).status === 403 && (await start(SUP, oUpi, good)).status === 403 && (await start(null, oUpi, good)).status === 401);
+
+      // --- which orders
+      let adm = await call(SA, "GET", `/admin/orders/${oCod}`);
+      check("admin order: a cash order can't be refunded to source (can_refund_to_source false, reason cash_order, source_refunds [])", adm.status === 200 && adm.body.can_refund_to_source === false && adm.body.refund_to_source_blocked_reason === "cash_order" && adm.body.refundable_to_source === 0 && Array.isArray(adm.body.source_refunds));
+      check("starting one on a cash order: 409 cash_order; on a credits order: 409 credits_order", (await start(SA, oCod, { ...good, ticket_ref: TotherOrder })).body.code === "cash_order" && (await start(SA, oWallet, { ...good, ticket_ref: await ticketOf(cid, oWallet) })).body.code === "credits_order");
+      adm = await call(SA, "GET", `/admin/orders/${oUpi}`);
+      check("a UPI order with no credits left: blocked with no_credit_balance", adm.body.can_refund_to_source === false && adm.body.refund_to_source_blocked_reason === "no_credit_balance");
+      check("starting it anyway: 409 no_credit_balance and no Razorpay call", (await start(SA, oUpi, good)).body.code === "no_credit_balance" && rzp.refundCalls.length === 0);
+
+      // the customer got 300 in credits from a cancellation refund
+      await db.transaction((trx) => refundsSvc.recordRefund({ id: oUpi, customer_id: cid }, 300, "admin_cancel", trx));
+      adm = await call(SA, "GET", `/admin/orders/${oUpi}`);
+      check("with 300 in credits: can_refund_to_source true, refundable_to_source = min(paid 450, credits 300) = 300", adm.body.can_refund_to_source === true && adm.body.refundable_to_source === 300);
+
+      // --- validation
+      const bad = await Promise.all([{ ...good, amount: 0 }, { ...good, amount: 1.234 }, { ...good, amount: "x" }, { ...good, reason: "" }, { ...good, ticket_ref: "" }, { ...good, ticket_ref: "ABC-1" }].map((b) => start(SA, oUpi, b)));
+      check("bad amount (0, 3 decimals, text), missing reason, missing / malformed ticket -> 400", bad.every((r) => r.status === 400 && typeof r.body.error === "string"));
+      check("another customer's ticket -> 400 ticket_not_found; a ticket about a different order -> 400 ticket_other_order", (await start(SA, oUpi, { ...good, ticket_ref: Tother })).body.code === "ticket_not_found" && (await start(SA, oUpi, { ...good, ticket_ref: TotherOrder })).body.code === "ticket_other_order");
+      const tooMuch = await start(SA, oUpi, { ...good, amount: 300.01 });
+      check("more than the credits: 409 amount_too_high with refundable_to_source 300", tooMuch.status === 409 && tooMuch.body.code === "amount_too_high" && tooMuch.body.refundable_to_source === 300);
+      rzp.payment = { id: "pay_SRF1", amount: 45000, amount_refunded: 30000, status: "captured" };
+      const rzpCap = await start(SA, oUpi, good);
+      check("Razorpay says 300 of the 450 is already refunded (dashboard): only 150 is allowed now", rzpCap.status === 409 && rzpCap.body.refundable_to_source === 150);
+      rzp.payment = { id: "pay_SRF1", amount: 45000, amount_refunded: 0, status: "captured" };
+      rzp.fetchError = new TypeError("Cannot read properties of undefined (reading 'status')");
+      const down = await start(SA, oUpi, good);
+      rzp.fetchError = null;
+      check("Razorpay unreachable when checking: 502 razorpay_unavailable, nothing changed", down.status === 502 && down.body.code === "razorpay_unavailable" && (await balance()) === 300 && (await db("source_refunds").count({ n: "*" }).first()).n === 0);
+
+      // --- success
+      pushes.length = 0;
+      rzp.refundAnswer = (opts) => ({ id: "rfnd_SRF1", status: "pending", amount: 20000, notes: opts.notes });
+      const ok = await start(SA, oUpi, good); await settle();
+      const row1 = await db("source_refunds").where({ order_id: oUpi }).first();
+      const debit = await db("wallet_ledger").where({ owner_type: "customer", owner_id: cid, reason: "refund_to_source" }).first();
+      check("success: 201 { refund } initiated, with the Razorpay refund id, reason, ticket and who did it", ok.status === 201 && ok.body.refund.status === "initiated" && ok.body.refund.razorpay_refund_id === "rfnd_SRF1" && ok.body.refund.amount === 200 && ok.body.refund.ticket_ref === T && ok.body.refund.created_by_name === "SRF super_admin" && ok.body.refund.reason === good.reason);
+      check("Razorpay was asked once for 200 on the order's payment, receipt srf_<id>, notes carry the order and our row id", rzp.refundCalls.length === 1 && rzp.refundCalls[0].pid === "pay_SRF1" && rzp.refundCalls[0].amount === 200 && rzp.refundCalls[0].opts.receipt === `srf_${row1.id}` && rzp.refundCalls[0].opts.notes.source_refund_id === String(row1.id) && rzp.refundCalls[0].opts.notes.order_id === String(oUpi));
+      check("the same 200 is taken out of the customer's credits (ledger debit refund_to_source on this order) in the same step", (await balance()) === 100 && debit && Number(debit.amount) === 200 && debit.entry_type === "debit" && debit.related_order_id === oUpi && row1.debit_ledger_id === debit.id && row1.support_ticket_id !== null);
+      check("the customer is told: 'Refund initiated'", pushes.length === 1 && pushes[0].type === "customer" && pushes[0].id === cid && pushes[0].title === "Refund initiated" && /₹200/.test(pushes[0].body));
+      const cView = await call(C, "GET", `/orders/${oUpi}`);
+      const cList = await call(C, "GET", "/orders");
+      const listed = (cList.body.orders || []).find((o) => o.id === oUpi);
+      check("the customer's order shows source_refunds [{ id, amount, status, created_at, processed_at, reference }] and nothing else about it", cView.status === 200 && cView.body.order.source_refunds.length === 1 && Object.keys(cView.body.order.source_refunds[0]).sort().join() === "amount,created_at,id,processed_at,reference,status" && cView.body.order.source_refunds[0].reference === "rfnd_SRF1" && !/srf_secret|SRF super_admin|money on the card/.test(cView.text));
+      check("the customer's order list carries the same source_refunds (and [] on other orders)", !!listed && listed.source_refunds.length === 1 && listed.source_refunds[0].status === "initiated" && ((cList.body.orders || []).find((o) => o.id === oCod) || { source_refunds: [] }).source_refunds.length === 0);
+      const led = await call(C, "GET", "/wallet/ledger");
+      check("the wallet history shows the refund_to_source debit for this order", led.status === 200 && (led.body.ledger || []).some((e) => e.reason === "refund_to_source" && e.related_order_id === oUpi && e.entry_type === "debit"));
+      adm = await call(SA, "GET", `/admin/orders/${oUpi}`);
+      check("admin order: the refund with its admin details, refundable now 100 (credits left)", adm.body.source_refunds.length === 1 && adm.body.source_refunds[0].ticket_ref === T && adm.body.refundable_to_source === 100);
+
+      // --- webhook: processed, once
+      pushes.length = 0;
+      let wh = await hook(refundEvent("refund.processed", { id: "rfnd_SRF1", payment_id: "pay_SRF1", amount: 20000, notes: { source_refund_id: String(row1.id) } })); await settle();
+      const after1 = await db("source_refunds").where({ id: row1.id }).first();
+      check("webhook refund.processed -> processed with processed_at, the customer told 'Refund completed'", wh.statusCode === 200 && wh.body.result === "processed" && after1.status === "processed" && after1.processed_at !== null && pushes.length === 1 && pushes[0].title === "Refund completed");
+      wh = await hook(refundEvent("refund.processed", { id: "rfnd_SRF1", payment_id: "pay_SRF1" })); await settle();
+      check("the same event again changes nothing and pushes nothing", wh.body.result === "already_settled" && pushes.length === 1);
+      wh = await hook(refundEvent("refund.processed", { id: "rfnd_NOT_OURS", payment_id: "pay_other" }));
+      check("a refund we didn't start (dashboard) is acknowledged and ignored", wh.statusCode === 200 && wh.body.handled === false && wh.body.result === "not_ours");
+
+      // --- Razorpay refuses at once: credits back
+      pushes.length = 0;
+      rzp.payment = { id: "pay_SRF1", amount: 45000, amount_refunded: 20000, status: "captured" };
+      rzp.refundAnswer = { statusCode: 400, error: { code: "BAD_REQUEST_ERROR", description: "The refund amount provided is greater than amount captured" } };
+      const refused = await start(SA, oUpi, { ...good, amount: 60 }); await settle();
+      const row2 = await db("source_refunds").where({ order_id: oUpi }).orderBy("id", "desc").first();
+      check("Razorpay refuses (400): 502 razorpay_refused with its reason, the row is failed and the 60 is back in credits (refund_to_source_reversed)", refused.status === 502 && refused.body.code === "razorpay_refused" && /greater than amount captured/.test(refused.body.error) && row2.status === "failed" && (await balance()) === 100 && Number((await db("wallet_ledger").where({ id: row2.reversal_ledger_id }).first()).amount) === 60 && (await db("wallet_ledger").where({ id: row2.reversal_ledger_id }).first()).reason === "refund_to_source_reversed");
+      check("the customer is told it didn't go through and the money is in credits (no 'initiated' push)", pushes.length === 1 && pushes[0].title === "Refund didn't go through");
+
+      // --- Razorpay doesn't answer: credits stay taken, the webhook settles it
+      pushes.length = 0;
+      rzp.refundAnswer = new Error("razorpay_timeout");
+      const unknown = await start(SA, oUpi, { ...good, amount: 40 }); await settle();
+      const row3 = await db("source_refunds").where({ order_id: oUpi }).orderBy("id", "desc").first();
+      check("no answer from Razorpay: 202 with a warning, row initiated + needs_check, the 40 stays taken (never re-credited on a guess)", unknown.status === 202 && typeof unknown.body.warning === "string" && row3.status === "initiated" && row3.needs_check === 1 && row3.razorpay_refund_id === null && (await balance()) === 60);
+      wh = await hook(refundEvent("refund.failed", { id: "rfnd_SRF3", payment_id: "pay_SRF1", notes: { source_refund_id: String(row3.id) } })); await settle();
+      const row3b = await db("source_refunds").where({ id: row3.id }).first();
+      check("webhook refund.failed found by our row id in the notes: failed, refund id stored, the 40 back in credits", wh.body.result === "failed_credits_returned" && row3b.status === "failed" && row3b.razorpay_refund_id === "rfnd_SRF3" && (await balance()) === 100);
+      wh = await hook(refundEvent("refund.failed", { id: "rfnd_SRF3", payment_id: "pay_SRF1" })); await settle();
+      check("the failure is credited back exactly once", wh.body.result === "already_settled" && (await balance()) === 100 && (await db("wallet_ledger").where({ owner_type: "customer", owner_id: cid, reason: "refund_to_source_reversed" }).count({ n: "*" }).first()).n === 2);
+      check("a notes id pointing at a row of a different payment is not trusted", (await hook(refundEvent("refund.failed", { id: "rfnd_X", payment_id: "pay_OTHER", notes: { source_refund_id: String(row1.id) } }))).body.result === "not_ours" && (await db("source_refunds").where({ id: row1.id }).first()).status === "processed");
+
+      // --- the support ticket picker
+      const tl = await call(SA, "GET", `/admin/support-tickets?customer_id=${cid}`);
+      const tlo = await call(SA, "GET", `/admin/support-tickets?customer_id=${cid}&order_id=${oUpi}`);
+      check("GET /admin/support-tickets?customer_id= (and &order_id=) lists only that customer's (that order's) tickets", tl.status === 200 && tl.body.tickets.length >= 3 && tl.body.tickets.every((t) => t.customer.id === cid) && tlo.body.tickets.length === 1 && tlo.body.tickets[0].reference === T && (await call(SA, "GET", "/admin/support-tickets?customer_id=abc")).status === 400);
+
+      // --- no Razorpay keys on the server
+      delete process.env.RAZORPAY_KEY_ID;
+      adm = await call(SA, "GET", `/admin/orders/${oUpi}`);
+      check("without Razorpay keys nothing can be refunded to source (razorpay_not_configured)", adm.body.can_refund_to_source === false && adm.body.refund_to_source_blocked_reason === "razorpay_not_configured" && (await start(SA, oUpi, good)).body.code === "razorpay_not_configured");
+    } finally {
+      Object.assign(payment, { fetchPayment: real.fetchPayment, refundPayment: real.refundPayment });
+      push.sendToOwner = real.sendToOwner; push.notifyLater = real.notifyLater;
+      for (const k of envKeys) { if (savedEnv[k] === undefined) delete process.env[k]; else process.env[k] = savedEnv[k]; }
+      await db("admins").where("email", "like", "%@srf.test").delete();
+      await new Promise((resolve) => server.close(resolve));
+    }
+  }
+
   console.log(`\n=== ${pass} passed, ${fail} failed ===`);
   process.exit(fail > 0 ? 1 : 0);
 }

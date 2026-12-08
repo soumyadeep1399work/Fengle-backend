@@ -12,7 +12,7 @@ function baseQuery() {
 }
 
 /**
- * GET /admin/support-tickets?status=&category=&q=&limit=&offset= -> { tickets: [ticket + customer], total }
+ * GET /admin/support-tickets?status=&category=&q=&customer_id=&order_id=&limit=&offset= -> { tickets: [ticket + customer], total }
  * Order is chosen here: open / in_progress is a work queue, so the longest-waiting complaint is first (oldest first); resolved or no
  * status filter is newest first.
  */
@@ -23,7 +23,12 @@ async function listTickets(req, res) {
   const limit = Math.min(Math.max(parseInt(req.query.limit, 10) || 25, 1), 100);
   const offset = Math.max(parseInt(req.query.offset, 10) || 0, 0);
 
+  const customerId = req.query.customer_id !== undefined && req.query.customer_id !== "" ? Number(req.query.customer_id) : null;
+  const orderId = req.query.order_id !== undefined && req.query.order_id !== "" ? Number(req.query.order_id) : null;
+  if ((customerId !== null && !(Number.isInteger(customerId) && customerId > 0)) || (orderId !== null && !(Number.isInteger(orderId) && orderId > 0))) return res.status(400).json({ error: "customer_id and order_id must be positive numbers" });
   const filter = (qb) => {
+    if (customerId) qb.where("t.customer_id", customerId);
+    if (orderId) qb.where("t.order_id", orderId);
     if (status) qb.where("t.status", status);
     if (category) qb.where("t.category", category);
     if (q && String(q).trim()) {

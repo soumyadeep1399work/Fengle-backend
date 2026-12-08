@@ -4,6 +4,7 @@ const refunds = require("../services/refunds.service");
 const { notifyLater } = require("../services/push.service");
 const orderPush = require("../services/orderNotifications.service");
 const adminWebPush = require("../services/adminWebPush.service");
+const sourceRefunds = require("../services/sourceRefunds.service");
 
 const UNPAID = ["pending", "failed"];
 
@@ -69,6 +70,21 @@ async function handleWebhook(req, res) {
   }
 
   const event = req.body && req.body.event;
+
+  // Refunds to the original payment method (sourceRefunds.service.js): processed / failed. Events must be enabled on the webhook in the
+  // Razorpay dashboard (refund.processed, refund.failed).
+  if (event === "refund.processed" || event === "refund.failed") {
+    const refund = req.body.payload && req.body.payload.refund && req.body.payload.refund.entity;
+    try {
+      const result = await sourceRefunds.handleRefundEvent(event, refund);
+      console.log(`[razorpay-webhook] ${event} ${refund && refund.id}: ${result}`);
+      return res.json({ received: true, handled: result !== "not_ours" && result !== "no_entity", result });
+    } catch (err) {
+      console.error(`[razorpay-webhook] failed to record ${event} ${refund && refund.id}:`, err);
+      return res.status(500).json({ error: "Could not record the refund" });
+    }
+  }
+
   const entity = req.body && req.body.payload && req.body.payload.payment && req.body.payload.payment.entity;
 
   // payment.captured is the one that means "the money is ours". payment.failed

@@ -7,6 +7,7 @@ const restaurantPayable = require("../services/restaurantPayable.service");
 const adminWebPush = require("../services/adminWebPush.service");
 const liveTracking = require("../services/liveTracking.service");
 const refunds = require("../services/refunds.service");
+const sourceRefunds = require("../services/sourceRefunds.service");
 const { stripInternalOrderFields, stripInternalLineFields } = require("../utils/orderPrivacy");
 const db = require("../config/db");
 const routing = require("../services/routing.service");
@@ -978,7 +979,7 @@ async function getOrder(req, res) {
         ...(estimatedRiderPayout !== undefined ? { estimated_rider_payout: estimatedRiderPayout } : {}),
         categories,
         category_name: categories.map((c) => c.name).join(" + "),
-        ...(type === "customer" ? { offer_savings: offerSavingsOf(items), refunds: await refunds.forOrder(order.id) } : {}),
+        ...(type === "customer" ? { offer_savings: offerSavingsOf(items), refunds: await refunds.forOrder(order.id), source_refunds: (await sourceRefunds.forOrdersCustomer([order.id])).get(order.id) || [] } : {}),
         cancelled: order.status === "cancelled",
         riderRating: order.rider_rating,
         riderRatingComment: order.rider_rating_comment,
@@ -1269,6 +1270,7 @@ async function listMyOrders(req, res) {
       );
 
   const liveRiderPay = type === "rider" || type === "admin" ? await shipping.loadRuleSet(db, "rider_pay") : null;
+  const sourceRefundsByOrder = type === "customer" ? await sourceRefunds.forOrdersCustomer(orderIds) : null;
   res.json({
     orders: await Promise.all(orders.map(async (o) => {
       const items = itemsByOrderId[o.id] || [];
@@ -1276,7 +1278,7 @@ async function listMyOrders(req, res) {
       return scrubRiderPay(scrubDeliveryOtp(
         {
           ...withCancelInfo(o), items, categories, category_name: categories.map((c) => c.name).join(" + "),
-          ...(type === "customer" ? { offer_savings: savingsByOrderId[o.id] || 0 } : {}),
+          ...(type === "customer" ? { offer_savings: savingsByOrderId[o.id] || 0, source_refunds: sourceRefundsByOrder.get(o.id) || [] } : {}),
           ...(liveRiderPay ? { estimated_rider_payout: await riderPay.estimatePayout({ order: o, restaurant: restaurantById[o.restaurant_id], ruleSet: liveRiderPay }) } : {}),
           ...restaurantContactFields(type, restaurantById[o.restaurant_id]),
           ...customerContactFields(type, customerById[o.customer_id]),
