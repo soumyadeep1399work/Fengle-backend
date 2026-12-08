@@ -41,6 +41,7 @@ router.get("/support/contact", require("../controllers/partnerSupport.controller
 router.use("/support", require("./support.routes")); // customer complaints with a reference number
 router.get("/onboarding-slides", require("../controllers/onboardingSlides.controller").listPublic); // public: the Customer app's intro slides, shown before login
 router.get("/app-media/making-video", require("../controllers/appMedia.controller").getMakingVideoPublic); // public: the "making of your food" video (one for every order)
+router.get("/home-banners", require("../controllers/homeBanners.controller").listPublic); // public: the Home hero slides (live ones only)
 router.get("/app-notice", require("../controllers/appNotices.controller").getLive); // public: the Customer app's popup notice (newest live one or null)
 router.use("/partner", partnerDocumentRoutes); // partner.fengle.in document portal
 

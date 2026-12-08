@@ -82,6 +82,14 @@ router.get("/app-media/making-video", appMedia.getMakingVideoAdmin);
 router.post("/app-media/making-video", staff, mediaUpload({ field: "video", maxBytes: appMedia.MAKING_VIDEO_MAX_BYTES }), appMedia.setMakingVideo);
 router.delete("/app-media/making-video", staff, appMedia.deleteMakingVideo);
 
+// Home hero banners (2026-12-08): full-width slides on the Customer app's Home, max 10, each with a tap action and optional schedule.
+const homeBanners = require("../controllers/homeBanners.controller");
+router.get("/home-banners", homeBanners.listAdmin);
+router.post("/home-banners", staff, mediaUpload({ field: "file", maxBytes: appMedia.ITEM_FILE_MAX_BYTES }), homeBanners.create);
+router.put("/home-banners/order", staff, homeBanners.reorder); // before /:id
+router.patch("/home-banners/:id", staff, mediaUpload({ field: "file", maxBytes: appMedia.ITEM_FILE_MAX_BYTES }), homeBanners.update);
+router.delete("/home-banners/:id", staff, homeBanners.remove);
+
 // Customer complaints: every role may read AND resolve (support works this queue), so the guard is explicit rather than omitted.
 const everyRole = requireRole("super_admin", "ops", "support");
 router.get("/support-tickets", everyRole, adminSupport.listTickets);

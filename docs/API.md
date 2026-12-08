@@ -624,6 +624,21 @@ Files go to the PUBLIC bucket (like dish photos) under a new random key per uplo
 
 Proxy limits: live Apache 2.4.66 has no body limit below 1 GB; staging nginx `client_max_body_size` is 35m (`deploy/staging/nginx-staging-api.conf`).
 
+## Home hero banners (added 2026-12-08)
+
+Full-width slides at the top of the Customer app's Home (the address and search bar sit on top), videos or photos set by an admin. They REPLACE the app's automatic coupon/category banner; with no live slide the area hides. Same file rules as "Customer-app media" above: public bucket, new `media/<uuid>` key per upload, MP4 only (max 15 MB, optional `poster`), photos/posters JPEG/PNG/WebP max 5 MB stored as WebP. **Max 10 slides.** Reads: every admin role; writes: `super_admin` + `ops`. Table `home_banners` (mig 70). Suggested file: 1080×810 (4:3) MP4, 5-15 s, ≤ 4 MB; the top ~110 dp is behind the address/search bar.
+
+| Method | Path | Notes |
+|---|---|---|
+| GET | `/home-banners` | Public, `Cache-Control: public, max-age=60`. `{ banners: [{ id, kind: "video"\|"photo", url, poster_url, action: { type: "none"\|"category"\|"item"\|"offers", target: "<id>"\|null } }] }`: only slides that are switched on and inside their window, in slide order, and never one whose category is inactive or whose dish is inactive / unpriced. `[]` when none. |
+| GET | `/admin/home-banners` | `{ banners: [{ id, kind, url, poster_url, size_bytes, action_type, action_target ("<id>"\|null), starts_at, ends_at, is_active, status: "live"\|"scheduled"\|"ended"\|"off", sort_order, created_at, updated_at, updated_by_admin_id }] }` |
+| POST | `/admin/home-banners` | multipart: `file` (+ optional `poster` for a video) and fields `action_type` (default `none`), `action_target` (category id / dish id; required for those types, ignored otherwise), `starts_at`, `ends_at` (ISO, optional), `is_active` (`true`/`false`, default true). Added last. **201** `{ banner }`. 400 `{ code }`: `invalid_action`, `invalid_target`, `target_not_found` (unknown or hidden category/dish), `invalid_date` (bad, or end not after start), `invalid_active`, `unsupported_file`, `not_an_image`; 409 `banner_limit`; 413 `file_too_large`. |
+| PATCH | `/admin/home-banners/:id` | JSON or multipart. Any of the fields above (`""`/null clears a date); a new `file` replaces the slide's file and poster; a `poster` alone replaces a video's poster (400 `poster_not_allowed` on a photo). → `{ banner }`. 400 "Nothing to change"; 404. |
+| PUT | `/admin/home-banners/order` | `{ ids }` = every banner id once, new order → `{ banners }`. 400 `ids_mismatch`. |
+| DELETE | `/admin/home-banners/:id` | `{ deleted: true }`; the files are removed best-effort. 404. |
+
+Times are compared on the server's clock (status in the admin list, the public filter); a slide can appear up to 60 s after its start because of the cache.
+
 ## Delivery availability: riders online + waiting orders (added 2026-10-30)
 
 **Online rider** = `riders.status = 'active'` AND approved AND documents in order (when enforced) AND a known location (`last_known_lat/lng`). Suspended, unapproved, offline and "active but never sent a location" riders don't count. There is no staleness filter. **Free** = online and not on an `accepted` / `picked_up` / `on_the_way` order. One module decides both: `services/riderDispatch.service.js`.

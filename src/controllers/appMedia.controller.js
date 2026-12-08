@@ -219,6 +219,7 @@ async function listItemMediaPublic(req, res) {
 }
 
 module.exports = {
+  MediaError, head, storeVideo, storePhoto, sendError, // shared with homeBanners.controller.js
   MAKING_VIDEO_MAX_BYTES, ITEM_FILE_MAX_BYTES, PHOTO_MAX_BYTES, MAX_ITEM_MEDIA,
   getMakingVideoPublic, getMakingVideoAdmin, setMakingVideo, deleteMakingVideo,
   listItemMediaAdmin, addItemMedia, reorderItemMedia, deleteItemMedia, listItemMediaPublic,

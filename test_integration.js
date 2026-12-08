@@ -7889,6 +7889,117 @@ async function main() {
     }
   }
 
+  console.log("\n--- Test 87: Home hero banners (admin slides with tap action + schedule, public live list) ---");
+  {
+    const http = require("http");
+    const fsp = require("fs").promises;
+    const pathM = require("path");
+    const sharpM = require("sharp");
+    const bcrypt = require("bcrypt");
+    const { signToken } = require("./src/utils/jwt");
+    const storage = require("./src/services/storage.service");
+    const { TMP_DIR } = require("./src/middleware/mediaUpload.middleware");
+    const savedBucket = process.env.AWS_S3_BUCKET;
+    delete process.env.AWS_S3_BUCKET;
+    const app = require("./src/app");
+    const server = await new Promise((resolve) => { const s = http.createServer(app).listen(0, () => resolve(s)); });
+    const base = `http://127.0.0.1:${server.address().port}/api/v1`;
+    const call = async (who, method, p, body) => {
+      const isForm = body instanceof FormData;
+      const r = await fetch(base + p, { method, headers: { ...(who ? { Authorization: `Bearer ${who.token}` } : {}), ...(body !== undefined && !isForm ? { "Content-Type": "application/json" } : {}) }, body: body === undefined ? undefined : isForm ? body : JSON.stringify(body) });
+      const text = await r.text();
+      let json = null; try { json = JSON.parse(text); } catch { /* none */ }
+      return { status: r.status, body: json, headers: r.headers };
+    };
+    const mp4 = (n = 200) => Buffer.concat([Buffer.from([0, 0, 0, 0x20]), Buffer.from("ftypisom"), Buffer.alloc(n)]);
+    const png = await sharpM({ create: { width: 40, height: 30, channels: 3, background: "#4b18a6" } }).png().toBuffer();
+    const form = (fields = {}, file, poster) => {
+      const f = new FormData();
+      if (file) f.append("file", new Blob([file]), "f.bin");
+      if (poster) f.append("poster", new Blob([poster]), "p.png");
+      for (const [k, v] of Object.entries(fields)) f.append(k, String(v));
+      return f;
+    };
+    const onDisk = async (url) => { const m = /\/uploads\/(media\/[^?]+)$/.exec(url || ""); if (!m) return false; try { await fsp.access(pathM.join(storage.UPLOAD_DIR, m[1])); return true; } catch { return false; } };
+    const later = (min) => new Date(Date.now() + min * 60000).toISOString();
+    try {
+      const hash = await bcrypt.hash("a-long-password-1", 4);
+      const mk = async (role) => { const [id] = await db("admins").insert({ name: `banner ${role}`, email: `${role}@banner.test`, password_hash: hash, role }); return { id, token: signToken({ id, type: "admin" }) }; };
+      const SA = await mk("super_admin"), OPS = await mk("ops"), SUP = await mk("support");
+      const [catId] = await db("categories").insert({ name: "Banner Test Category", is_active: true });
+      const [itemId] = await db("items").insert({ category_id: catId, name: "Banner Biryani", price: 220, created_by_type: "admin" });
+      await db("home_banners").delete();
+
+      let r = await call(null, "GET", "/home-banners");
+      check("public GET /home-banners -> { banners: [] } with nothing set, cached 60 s", r.status === 200 && r.body.banners.length === 0 && r.headers.get("cache-control") === "public, max-age=60");
+      check("support can't add (403); no token 401", (await call(SUP, "POST", "/admin/home-banners", form({}, png))).status === 403 && (await call(null, "POST", "/admin/home-banners", form({}, png))).status === 401);
+
+      const errs = await Promise.all([
+        call(OPS, "POST", "/admin/home-banners", form({ action_type: "party" }, png)),
+        call(OPS, "POST", "/admin/home-banners", form({ action_type: "category" }, png)),
+        call(OPS, "POST", "/admin/home-banners", form({ action_type: "category", action_target: 999999 }, png)),
+        call(OPS, "POST", "/admin/home-banners", form({ starts_at: later(60), ends_at: later(30) }, png)),
+        call(OPS, "POST", "/admin/home-banners", form({ starts_at: "next tuesday" }, png)),
+        call(OPS, "POST", "/admin/home-banners", form({ is_active: "maybe" }, png)),
+        call(OPS, "POST", "/admin/home-banners", form({}, Buffer.from("not a picture or a video at all"))),
+        call(OPS, "POST", "/admin/home-banners", form({})),
+      ]);
+      check("validation: bad action 400 invalid_action, missing target invalid_target, unknown category target_not_found, end before start / bad date invalid_date, bad switch invalid_active, text file unsupported_file, no file 400",
+        errs.map((e) => e.body && e.body.code).join() === "invalid_action,invalid_target,target_not_found,invalid_date,invalid_date,invalid_active,unsupported_file," && errs.every((e) => e.status === 400) && (await db("home_banners").count({ n: "*" }).first()).n === 0);
+
+      const b1 = await call(OPS, "POST", "/admin/home-banners", form({ action_type: "category", action_target: catId }, png));
+      check("a photo slide opening a category: 201, WebP, live, target as a string id", b1.status === 201 && b1.body.banner.kind === "photo" && /\.webp$/.test(b1.body.banner.url) && b1.body.banner.status === "live" && b1.body.banner.action_target === String(catId) && b1.body.banner.sort_order === 0 && b1.body.banner.is_active === true);
+      const b2 = await call(SA, "POST", "/admin/home-banners", form({ action_type: "item", action_target: itemId, starts_at: later(60) }, mp4(), png));
+      check("a video slide (with poster) opening a dish, starting in an hour: scheduled", b2.status === 201 && b2.body.banner.kind === "video" && /\.webp$/.test(b2.body.banner.poster_url) && b2.body.banner.status === "scheduled" && b2.body.banner.action_type === "item");
+      const b3 = await call(OPS, "POST", "/admin/home-banners", form({ action_type: "offers", is_active: "false" }, png));
+      const b4 = await call(OPS, "POST", "/admin/home-banners", form({ starts_at: later(-120), ends_at: later(-60) }, png));
+      check("switched off -> 'off'; window in the past -> 'ended'; offers/none keep no target", b3.body.banner.status === "off" && b3.body.banner.action_target === null && b4.body.banner.status === "ended" && b4.body.banner.action_type === "none");
+
+      r = await call(null, "GET", "/home-banners");
+      check("the public list has only the live slide, as { id, kind, url, poster_url, action: { type, target } }", r.body.banners.length === 1 && r.body.banners[0].id === b1.body.banner.id && Object.keys(r.body.banners[0]).sort().join() === "action,id,kind,poster_url,url" && r.body.banners[0].action.type === "category" && r.body.banners[0].action.target === String(catId));
+
+      r = await call(OPS, "PATCH", `/admin/home-banners/${b3.body.banner.id}`, { is_active: true });
+      check("PATCH (JSON) switches the offers slide on -> live", r.status === 200 && r.body.banner.status === "live");
+      r = await call(OPS, "PATCH", `/admin/home-banners/${b2.body.banner.id}`, { starts_at: "" });
+      check("clearing the start time makes the scheduled video live", r.status === 200 && r.body.banner.status === "live" && r.body.banner.starts_at === null);
+      check("PATCH can't set an end before the start (400 invalid_date); empty PATCH 400; unknown id 404", (await call(OPS, "PATCH", `/admin/home-banners/${b4.body.banner.id}`, { ends_at: later(-180) })).body.code === "invalid_date" && (await call(OPS, "PATCH", `/admin/home-banners/${b1.body.banner.id}`, {})).status === 400 && (await call(OPS, "PATCH", "/admin/home-banners/999999", { is_active: true })).status === 404);
+      r = await call(null, "GET", "/home-banners");
+      check("public list now: category photo, dish video, offers (target null), in slide order", r.body.banners.map((b) => b.id).join() === [b1, b2, b3].map((b) => b.body.banner.id).join() && r.body.banners[1].poster_url === b2.body.banner.poster_url && r.body.banners[2].action.target === null);
+
+      await db("items").where({ id: itemId }).update({ is_active: false });
+      r = await call(null, "GET", "/home-banners");
+      check("a slide whose dish is no longer shown is left out (admin still sees it)", !r.body.banners.some((b) => b.id === b2.body.banner.id) && (await call(SUP, "GET", "/admin/home-banners")).body.banners.some((b) => b.id === b2.body.banner.id));
+      check("pointing a slide at a hidden dish is refused (target_not_found)", (await call(OPS, "PATCH", `/admin/home-banners/${b1.body.banner.id}`, { action_type: "item", action_target: itemId })).body.code === "target_not_found");
+      await db("items").where({ id: itemId }).update({ is_active: true });
+
+      const oldUrl = b1.body.banner.url;
+      r = await call(OPS, "PATCH", `/admin/home-banners/${b1.body.banner.id}`, form({}, mp4(300), png));
+      await new Promise((res) => setTimeout(res, 80));
+      check("PATCH with a new file replaces it (photo -> video), the old file is removed, the action is kept", r.status === 200 && r.body.banner.kind === "video" && r.body.banner.url !== oldUrl && !(await onDisk(oldUrl)) && r.body.banner.action_target === String(catId));
+      check("a poster on a photo slide -> 400 poster_not_allowed", (await call(OPS, "PATCH", `/admin/home-banners/${b3.body.banner.id}`, form({}, null, png))).body.code === "poster_not_allowed");
+
+      const ids = (await call(SUP, "GET", "/admin/home-banners")).body.banners.map((b) => b.id);
+      check("reorder needs every id once (400 ids_mismatch)", (await call(OPS, "PUT", "/admin/home-banners/order", { ids: ids.slice(1) })).body.code === "ids_mismatch");
+      r = await call(OPS, "PUT", "/admin/home-banners/order", { ids: [...ids].reverse() });
+      check("reorder -> new order in the admin list", r.status === 200 && r.body.banners.map((b) => b.id).join() === [...ids].reverse().join());
+
+      for (let i = ids.length; i < 10; i++) await call(OPS, "POST", "/admin/home-banners", form({ is_active: "false" }, png));
+      const eleventh = await call(OPS, "POST", "/admin/home-banners", form({}, png));
+      check("at most 10 banners: the 11th -> 409 banner_limit", eleventh.status === 409 && eleventh.body.code === "banner_limit");
+
+      const gone = (await db("home_banners").where({ id: b2.body.banner.id }).first());
+      r = await call(OPS, "DELETE", `/admin/home-banners/${b2.body.banner.id}`);
+      await new Promise((res) => setTimeout(res, 80));
+      check("DELETE removes the slide and its video + poster files; again -> 404", r.status === 200 && r.body.deleted === true && !(await onDisk(gone.url)) && !(await onDisk(gone.poster_url)) && (await call(OPS, "DELETE", `/admin/home-banners/${b2.body.banner.id}`)).status === 404);
+      check("no upload temp files left behind", (await fsp.readdir(TMP_DIR)).filter((f) => f.endsWith(".part")).length === 0);
+    } finally {
+      if (savedBucket !== undefined) process.env.AWS_S3_BUCKET = savedBucket;
+      await db("home_banners").delete();
+      await db("admins").where("email", "like", "%@banner.test").delete();
+      await new Promise((resolve) => server.close(resolve));
+    }
+  }
+
   console.log(`\n=== ${pass} passed, ${fail} failed ===`);
   process.exit(fail > 0 ? 1 : 0);
 }
