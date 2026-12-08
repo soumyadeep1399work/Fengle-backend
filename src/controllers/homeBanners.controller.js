@@ -117,7 +117,12 @@ async function listPublic(req, res) {
   const out = [];
   for (const r of rows) {
     if ((r.action_type === "category" || r.action_type === "item") && !(await targetShown(r.action_type, r.action_target))) continue;
-    out.push({ id: r.id, kind: r.kind, url: r.url, poster_url: r.poster_url || null, action: { type: r.action_type, target: r.action_target === null ? null : String(r.action_target) } });
+    // category_id: the category to open — the dish's own category for an item (the app opens a dish through its category), the
+    // target itself for a category, null otherwise.
+    let categoryId = null;
+    if (r.action_type === "category") categoryId = String(r.action_target);
+    if (r.action_type === "item") categoryId = String((await db("items").where({ id: r.action_target }).first("category_id")).category_id);
+    out.push({ id: r.id, kind: r.kind, url: r.url, poster_url: r.poster_url || null, action: { type: r.action_type, target: r.action_target === null ? null : String(r.action_target), category_id: categoryId } });
   }
   res.set("Cache-Control", PUBLIC_CACHE);
   res.json({ banners: out });

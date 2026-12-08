@@ -7965,6 +7965,7 @@ async function main() {
       check("PATCH can't set an end before the start (400 invalid_date); empty PATCH 400; unknown id 404", (await call(OPS, "PATCH", `/admin/home-banners/${b4.body.banner.id}`, { ends_at: later(-180) })).body.code === "invalid_date" && (await call(OPS, "PATCH", `/admin/home-banners/${b1.body.banner.id}`, {})).status === 400 && (await call(OPS, "PATCH", "/admin/home-banners/999999", { is_active: true })).status === 404);
       r = await call(null, "GET", "/home-banners");
       check("public list now: category photo, dish video, offers (target null), in slide order", r.body.banners.map((b) => b.id).join() === [b1, b2, b3].map((b) => b.body.banner.id).join() && r.body.banners[1].poster_url === b2.body.banner.poster_url && r.body.banners[2].action.target === null);
+      check("action.category_id: the dish's category for an item, the category itself for a category, null for offers", r.body.banners[1].action.category_id === String(catId) && r.body.banners[0].action.category_id === String(catId) && r.body.banners[2].action.category_id === null);
 
       await db("items").where({ id: itemId }).update({ is_active: false });
       r = await call(null, "GET", "/home-banners");
