@@ -28,15 +28,15 @@ async function getMyProfile(req, res) {
 
 /**
  * A customer's name (2026-12-08: the Customer app makes it compulsory after login). Trimmed, inner spaces collapsed, 2-60 characters,
- * letters of any script (Bengali, Hindi... with their vowel signs), spaces and . ' - only, at least 2 letters. Returns the cleaned name
+ * letters of any script (Bengali, Hindi... with their vowel signs), spaces and . ' - only, starting with a letter (the
+ * Customer app's own rule, so a name the app accepts is never refused here). Returns the cleaned name
  * or null. POST /orders does NOT require a name yet (installed v8 apps have no name screen).
  */
 function cleanName(raw) {
   if (typeof raw !== "string") return null;
   const name = raw.normalize("NFC").trim().replace(/\s+/g, " ");
   if (name.length < 2 || name.length > 60) return null;
-  if (!/^[\p{L}\p{M}‌‍ .'’-]+$/u.test(name)) return null; // ZWNJ / ZWJ occur inside Indic-script names
-  if ((name.match(/\p{L}/gu) || []).length < 2) return null;
+  if (!/^[\p{L}\p{M}][\p{L}\p{M}‌‍ .'’-]*$/u.test(name)) return null; // starts with a letter; ZWNJ / ZWJ occur inside Indic-script names
   return name;
 }
 

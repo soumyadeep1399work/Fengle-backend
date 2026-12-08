@@ -7815,6 +7815,8 @@ async function main() {
       check("a Bengali name is accepted", r.status === 200 && r.body.profile.name === "সৌম্যদীপ দে");
       const bad = await Promise.all(["A", "Test123", " .. ", "x".repeat(61), "Robert'); DROP", 42].map((name) => call(C, "PATCH", "/profile/me", { name })));
       check("too short, digits, punctuation only, too long, symbols, not text -> 422 name_invalid; the name is unchanged", bad.every((b) => b.status === 422 && b.body.code === "name_invalid") && (await db("users").where({ id: cid }).first()).name === "সৌম্যদীপ দে");
+      const edge = await Promise.all(["प्रिया", "A.", ".Ab", "-Ravi"].map((name) => call(C, "PATCH", "/profile/me", { name })));
+      check("same rule as the app: Hindi with vowel signs and 'A.' are fine; a name starting with . or - -> 422", edge[0].status === 200 && edge[1].status === 200 && edge[2].body.code === "name_invalid" && edge[3].body.code === "name_invalid");
       r = await call(C, "PATCH", "/profile/me", { email: "media86@test.in" });
       check("an update without a name still works", r.status === 200 && r.body.profile.email === "media86@test.in");
 

@@ -52,7 +52,7 @@ So live tracking can be tested without moving: `POST /dev/orders/:id/ride` moves
 | Method | Path | Body | Notes |
 |---|---|---|---|
 | GET | `/profile/me` | — | → `{ profile: { id, name, phone, email, photo_url, veg_only, wallet_balance, notification_prefs, agreementRequired } }`. |
-| PATCH | `/profile/me` | any of `{ name, email, photo_url }` | Phone isn't editable (it's the login identity). **`name` (2026-12-08):** trimmed, inner spaces collapsed, 2-60 characters, letters of any script (with their vowel signs / joiners), spaces and `. ' -` only, at least 2 letters; otherwise **422 `{ error, code: "name_invalid" }`** and nothing is saved. The Customer app requires a name after login; `POST /orders` does NOT check it yet (installed v8 apps have no name screen). |
+| PATCH | `/profile/me` | any of `{ name, email, photo_url }` | Phone isn't editable (it's the login identity). **`name` (2026-12-08):** trimmed, inner spaces collapsed, 2-60 characters, letters of any script (with their vowel signs / joiners), spaces and `. ' -` only, starting with a letter (the Customer app's own rule); otherwise **422 `{ error, code: "name_invalid" }`** and nothing is saved. The Customer app requires a name after login; `POST /orders` does NOT check it yet (installed v8 apps have no name screen). |
 | PATCH | `/profile/preferences` | `{ veg_only }` | Cross-device veg-only sync. |
 | PATCH | `/profile/default-address` | `{ address_id }` | Sets the default; returns the full address list. Equivalent to `PATCH /addresses/:id {is_default:true}`. |
 | POST | `/profile/accept-agreement` | `{ agreement_version }` | The Customer app's one-time T&C popup — see "Customer app T&C popup" below. **Not** the restaurant/rider agreement feature; no file upload here. |
