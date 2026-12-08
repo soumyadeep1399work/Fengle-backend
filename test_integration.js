@@ -7709,7 +7709,7 @@ async function main() {
       check("success: 201 { refund } initiated, with the Razorpay refund id, reason, ticket and who did it", ok.status === 201 && ok.body.refund.status === "initiated" && ok.body.refund.razorpay_refund_id === "rfnd_SRF1" && ok.body.refund.amount === 200 && ok.body.refund.ticket_ref === T && ok.body.refund.created_by_name === "SRF super_admin" && ok.body.refund.reason === good.reason);
       check("Razorpay was asked once for 200 on the order's payment, receipt srf_<id>, notes carry the order and our row id", rzp.refundCalls.length === 1 && rzp.refundCalls[0].pid === "pay_SRF1" && rzp.refundCalls[0].amount === 200 && rzp.refundCalls[0].opts.receipt === `srf_${row1.id}` && rzp.refundCalls[0].opts.notes.source_refund_id === String(row1.id) && rzp.refundCalls[0].opts.notes.order_id === String(oUpi));
       check("the same 200 is taken out of the customer's credits (ledger debit refund_to_source on this order) in the same step", (await balance()) === 100 && debit && Number(debit.amount) === 200 && debit.entry_type === "debit" && debit.related_order_id === oUpi && row1.debit_ledger_id === debit.id && row1.support_ticket_id !== null);
-      check("the customer is told: 'Refund initiated'", pushes.length === 1 && pushes[0].type === "customer" && pushes[0].id === cid && pushes[0].title === "Refund initiated" && /₹200/.test(pushes[0].body));
+      check("the customer is told: 'Refund initiated'", pushes.length === 1 && pushes[0].type === "customer" && pushes[0].id === cid && pushes[0].title === "Refund initiated" && /₹200/.test(pushes[0].body) && pushes[0].data.type === "refund" && pushes[0].data.kind === "refund_to_source" && pushes[0].data.order_id === String(oUpi) && pushes[0].data.orderId === String(oUpi) && pushes[0].data.status === "initiated");
       const cView = await call(C, "GET", `/orders/${oUpi}`);
       const cList = await call(C, "GET", "/orders");
       const listed = (cList.body.orders || []).find((o) => o.id === oUpi);
@@ -7718,7 +7718,9 @@ async function main() {
       const led = await call(C, "GET", "/wallet/ledger");
       check("the wallet history shows the refund_to_source debit for this order", led.status === 200 && (led.body.ledger || []).some((e) => e.reason === "refund_to_source" && e.related_order_id === oUpi && e.entry_type === "debit"));
       adm = await call(SA, "GET", `/admin/orders/${oUpi}`);
-      check("admin order: the refund with its admin details, refundable now 100 (credits left)", adm.body.source_refunds.length === 1 && adm.body.source_refunds[0].ticket_ref === T && adm.body.refundable_to_source === 100);
+      check("admin order: the refund with its admin details; a second one is blocked while this one is in progress (refund_in_progress)", adm.body.source_refunds.length === 1 && adm.body.source_refunds[0].ticket_ref === T && adm.body.can_refund_to_source === false && adm.body.refund_to_source_blocked_reason === "refund_in_progress");
+      const second = await start(SA, oUpi, { ...good, amount: 10 });
+      check("starting another while one is initiated: 409 refund_in_progress, Razorpay not called again", second.status === 409 && second.body.code === "refund_in_progress" && rzp.refundCalls.length === 1);
 
       // --- webhook: processed, once
       pushes.length = 0;
@@ -7726,6 +7728,8 @@ async function main() {
       const after1 = await db("source_refunds").where({ id: row1.id }).first();
       check("webhook refund.processed -> processed with processed_at, the customer told 'Refund completed'", wh.statusCode === 200 && wh.body.result === "processed" && after1.status === "processed" && after1.processed_at !== null && pushes.length === 1 && pushes[0].title === "Refund completed");
       wh = await hook(refundEvent("refund.processed", { id: "rfnd_SRF1", payment_id: "pay_SRF1" })); await settle();
+      adm = await call(SA, "GET", `/admin/orders/${oUpi}`);
+      check("once Razorpay confirmed it, the next one is allowed again: refundable 100 (credits left)", adm.body.can_refund_to_source === true && adm.body.refundable_to_source === 100);
       check("the same event again changes nothing and pushes nothing", wh.body.result === "already_settled" && pushes.length === 1);
       wh = await hook(refundEvent("refund.processed", { id: "rfnd_NOT_OURS", payment_id: "pay_other" }));
       check("a refund we didn't start (dashboard) is acknowledged and ignored", wh.statusCode === 200 && wh.body.handled === false && wh.body.result === "not_ours");

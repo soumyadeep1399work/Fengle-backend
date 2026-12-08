@@ -68,6 +68,8 @@ async function eligibility(order) {
   const balance = r2(Math.max(0, Number(customer ? customer.wallet_balance : 0)));
   const refundable = r2(Math.min(remaining, balance));
   if (remaining <= 0) return { ...base, refund_to_source_blocked_reason: "fully_refunded" };
+  // One at a time (brief 2026-12-08): a refund still "initiated" (waiting for Razorpay / its webhook) blocks the next one.
+  if (await db("source_refunds").where({ order_id: order.id, status: "initiated" }).first("id")) return { ...base, refund_to_source_blocked_reason: "refund_in_progress" };
   if (balance <= 0) return { ...base, refund_to_source_blocked_reason: "no_credit_balance" };
   return { can_refund_to_source: true, refund_to_source_blocked_reason: null, refundable_to_source: refundable };
 }
@@ -93,7 +95,7 @@ function notifyCustomer(customerId, orderId, kind, amount) {
     processed: { title: "Refund completed", body: `${rupees(amount)} has been refunded to the UPI / card you paid with.` },
     failed: { title: "Refund didn't go through", body: `${rupees(amount)} is back in your Fengle credits. Please contact support.` },
   }[kind];
-  push.notifyLater(() => push.sendToOwner("customer", customerId, { ...text, data: { type: "refund_to_source", status: kind, orderId: String(orderId) } }));
+  push.notifyLater(() => push.sendToOwner("customer", customerId, { ...text, data: { type: "refund", kind: "refund_to_source", status: kind, order_id: String(orderId), orderId: String(orderId) } }));
 }
 
 /** initiated -> failed, giving the credits back. Idempotent: only the call that flips the status re-credits. Returns true when it did. */
@@ -156,6 +158,7 @@ async function initiateLocked(id, admin, amount, reason, ticketRef) {
       razorpay_not_configured: "Online payments (Razorpay) are not set up on this server.",
       fully_refunded: "The whole online payment of this order has already been refunded to the original method.",
       no_credit_balance: "The customer has no Fengle credits left to turn back into a refund.",
+      refund_in_progress: "A refund to the original payment method is already in progress for this order. Wait until Razorpay confirms it.",
     };
     throw new RefundError(409, elig.refund_to_source_blocked_reason, words[elig.refund_to_source_blocked_reason] || "This order can't be refunded to the original payment method.");
   }
