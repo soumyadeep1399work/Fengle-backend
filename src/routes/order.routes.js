@@ -18,11 +18,11 @@ router.get("/:id/invoice/pdf", requireAuth(["customer"]), orders.getOrderInvoice
 router.post("/:id/reorder", requireAuth(["customer"]), orders.reorder);
 
 // Restaurant
-router.post("/:id/accept", requireAuth(["restaurant"]), orders.acceptOrder);
-router.post("/:id/reject", requireAuth(["restaurant"]), orders.rejectOrder);
-router.post("/:id/acknowledge", requireAuth(["restaurant"]), orders.acknowledgeOrder); // Stop alarm: seen, not yet decided
-router.post("/:id/start-preparing", requireAuth(["restaurant"]), orders.startPreparing);
-router.post("/:id/mark-ready", requireAuth(["restaurant"]), orders.markReady);
+router.post("/:id/accept", requireAuth(["restaurant"], { permission: "orders" }), orders.acceptOrder);
+router.post("/:id/reject", requireAuth(["restaurant"], { permission: "orders" }), orders.rejectOrder);
+router.post("/:id/acknowledge", requireAuth(["restaurant"], { permission: "orders" }), orders.acknowledgeOrder); // Stop alarm: seen, not yet decided
+router.post("/:id/start-preparing", requireAuth(["restaurant"], { permission: "orders" }), orders.startPreparing);
+router.post("/:id/mark-ready", requireAuth(["restaurant"], { permission: "orders" }), orders.markReady);
 
 // Rider
 router.post("/:id/rider-acknowledge", requireAuth(["rider"]), orders.acknowledgeAsRider); // "View assignment" on the new-delivery alert
@@ -33,9 +33,9 @@ router.post("/:id/on-the-way", requireAuth(["rider"]), orders.markOnTheWay);
 router.post("/:id/delivered", requireAuth(["rider"]), orders.markDelivered);
 
 // Shared reads
-router.get("/", requireAuth(["customer", "restaurant", "rider"]), orders.listMyOrders);
+router.get("/", requireAuth(["customer", "restaurant", "rider"], { permission: "orders" }), orders.listMyOrders);
 router.get("/active", requireAuth(["customer"]), orders.listMyActiveOrders); // Home bar: orders still in progress (before /:id)
-router.get("/:id/status", requireAuth(["customer", "restaurant", "rider", "admin"]), orders.getOrderStatus);
-router.get("/:id", requireAuth(["customer", "restaurant", "rider", "admin"]), orders.getOrder);
+router.get("/:id/status", requireAuth(["customer", "restaurant", "rider", "admin"], { permission: "orders" }), orders.getOrderStatus);
+router.get("/:id", requireAuth(["customer", "restaurant", "rider", "admin"], { permission: "orders" }), orders.getOrder);
 
 module.exports = router;

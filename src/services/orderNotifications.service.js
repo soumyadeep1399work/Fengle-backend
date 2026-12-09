@@ -85,6 +85,7 @@ async function newOrderForRestaurant(orderId, { reminder = false } = {}) {
     data: { type: reminder ? "new_order_reminder" : "new_order", orderId: order.id },
     // The siren channel the Restaurant app creates; one notification per order (each reminder replaces the last and re-alerts).
     alert: { channelId: "new-orders", tag: `order-${order.id}` },
+    log: !reminder, // the history shows an order once, not every 30 s reminder
   });
 }
 

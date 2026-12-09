@@ -11,6 +11,8 @@
 const crypto = require("crypto");
 const fs = require("fs");
 const db = require("../config/db");
+const { permissionsFor } = require("../utils/staffRoles");
+const kitchenLog = require("./restaurantNotifications.service");
 
 const CHANNEL_ID = "orders"; // must match the Android channel the apps create
 const EXPO_PUSH_URL = "https://exp.host/--/api/v2/push/send";
@@ -243,13 +245,26 @@ async function sendToCustomerDevices(customerIds, { title, body, data = {} }) {
  * Send one notification to every device registered to an account.
  * @param {'customer'|'restaurant'|'rider'} ownerType
  * @param {number} ownerId
- * @param {{ title: string, body: string, data?: object }} notification
+ * @param {{ title: string, body: string, data?: object, alert?: object, permission?: string, log?: boolean }} notification
+ *
+ * A KITCHEN is several people (Business app, 2026-12-09): the push goes to the owner's phones and to every ACTIVE staff member whose role has
+ * `permission` (default "orders"), and it is written to the kitchen's notification history once (`log: false` for repeats such as the
+ * new-order reminders, which re-send the same alert).
  */
-async function sendToOwner(ownerType, ownerId, { title, body, data = {}, alert }) {
+async function sendToOwner(ownerType, ownerId, { title, body, data = {}, alert, permission = "orders", log = true }) {
   if (!ownerId) return;
   if (ownerType === "customer" && !(await customerWantsOrderUpdates(ownerId))) return;
 
-  const rows = await db("device_tokens").where({ owner_type: ownerType, owner_id: ownerId }).select("token");
+  if (ownerType === "restaurant" && log) await kitchenLog.record(ownerId, { type: data.type, title, body, data, permission });
+
+  let rows;
+  if (ownerType === "restaurant") {
+    const all = await db("device_tokens as d").leftJoin("restaurant_staff as s", "s.id", "d.staff_id")
+      .where({ "d.owner_type": ownerType, "d.owner_id": ownerId }).select("d.token", "d.staff_id", "s.role", "s.is_active");
+    rows = all.filter((r) => !r.staff_id || (r.role && r.is_active && permissionsFor(r.role).includes(permission)));
+  } else {
+    rows = await db("device_tokens").where({ owner_type: ownerType, owner_id: ownerId }).select("token");
+  }
   const tokens = rows.map((r) => r.token);
   if (!tokens.length) return;
 

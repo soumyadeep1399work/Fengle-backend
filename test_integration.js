@@ -8001,6 +8001,246 @@ async function main() {
     }
   }
 
+  console.log("\n--- Test 88: Business app (staff accounts + permissions, audit, push routing, notification history, special instructions, closure, history, dashboard) ---");
+  {
+    const http = require("http");
+    const bcrypt = require("bcrypt");
+    const { signToken } = require("./src/utils/jwt");
+    const otpU = require("./src/utils/otp");
+    const push = require("./src/services/push.service");
+    const orderPush = require("./src/services/orderNotifications.service");
+    const hours = require("./src/utils/serviceHours");
+    const { requireAuth } = require("./src/middleware/auth.middleware");
+    const app = require("./src/app");
+    const server = await new Promise((resolve) => { const s = http.createServer(app).listen(0, () => resolve(s)); });
+    const base = `http://127.0.0.1:${server.address().port}/api/v1`;
+    const realFetch = global.fetch;
+    const expoSent = [];
+    global.fetch = async (url, opts) => { // Expo push is the only outside call here: capture the tokens it would reach
+      if (String(url).includes("exp.host")) {
+        const msgs = JSON.parse(opts.body); expoSent.push(...msgs.map((m) => m.to));
+        return { ok: true, status: 200, json: async () => ({ data: msgs.map(() => ({ status: "ok" })) }) };
+      }
+      return realFetch(url, opts);
+    };
+    const call = async (who, method, p, body) => {
+      const res = await realFetch(base + p, { method, headers: { ...(who ? { Authorization: `Bearer ${who.token}` } : {}), ...(body !== undefined ? { "Content-Type": "application/json" } : {}) }, body: body === undefined ? undefined : JSON.stringify(body) });
+      const text = await res.text();
+      let json = null; try { json = JSON.parse(text); } catch { /* none */ }
+      return { status: res.status, body: json, headers: res.headers };
+    };
+    const denied = (r) => r.status === 403 && r.body && r.body.code === "permission_denied";
+    try {
+      const hash = await bcrypt.hash("a-long-password-1", 4);
+      const [aid] = await db("admins").insert({ name: "biz super", email: "super@biz88.test", password_hash: hash, role: "super_admin" });
+      const SA = { token: signToken({ id: aid, type: "admin" }) };
+      const [sid] = await db("admins").insert({ name: "biz support", email: "support@biz88.test", password_hash: hash, role: "support" });
+      const SUP = { token: signToken({ id: sid, type: "admin" }) };
+
+      const [rid] = await db("restaurants").insert({ name: "Staff Kitchen", owner_name: "Owner Olu", phone: "8800088001", address: "Staff Rd", lat: 26.2, lng: 91.2, radius_km: 5, status: "active" });
+      const OWNER = { token: signToken({ id: rid, type: "restaurant" }) };
+      const [cat88] = await db("categories").insert({ name: "Biz88 Cat" });
+      const [dish88] = await db("items").insert({ category_id: cat88, name: "Biz88 Dish", price: 100, image_url: "https://img.test/biz88.webp", created_by_type: "admin" });
+      await db("restaurant_categories").insert({ restaurant_id: rid, category_id: cat88 });
+      await db("restaurant_items").insert({ restaurant_id: rid, item_id: dish88, is_listed: true, is_available: true });
+
+      // ---- A) staff CRUD
+      const add = (name, phone, role) => call(OWNER, "POST", "/restaurants/me/staff", { name, phone, role });
+      let r = await add("Mina Manager", "8800088011", "manager");
+      const mgr = r.body.staff;
+      check("POST /restaurants/me/staff -> 201 with id, role, label, permissions, active", r.status === 201 && mgr.role === "manager" && mgr.role_label === "Restaurant Manager" && mgr.active === true && mgr.permissions.includes("payouts") && !mgr.permissions.includes("bank") && !mgr.permissions.includes("staff"));
+      const kit = (await add("Kim Kitchen", "8800088012", "kitchen")).body.staff;
+      const ord = (await add("Olly Orders", "8800088013", "orders")).body.staff;
+      check("kitchen staff = orders + menu + availability; order handler = orders only", kit.permissions.join() === "orders,menu,availability" && ord.permissions.join() === "orders");
+      check("phone already a kitchen's owner phone / already staff -> 409 phone_taken", (await add("X Y", "8800088001", "kitchen")).body.code === "phone_taken" && (await add("X Y", "8800088011", "kitchen")).body.code === "phone_taken");
+      check("bad name / phone / role -> 400", (await add("A", "8800088099", "kitchen")).body.code === "invalid_name" && (await add("Ok Name", "12345", "kitchen")).body.code === "invalid_phone" && (await add("Ok Name", "8800088099", "boss")).body.code === "invalid_role");
+      r = await call(OWNER, "GET", "/restaurants/me/staff");
+      check("GET /restaurants/me/staff: the owner row first (full access), then staff", r.status === 200 && r.body.staff[0].is_owner === true && r.body.staff[0].role === "owner" && r.body.staff[0].name === "Owner Olu" && r.body.staff[0].permissions.length >= 8 && r.body.staff.length === 4 && r.body.count === 3);
+      r = await call(OWNER, "PATCH", `/restaurants/me/staff/${ord.id}`, { name: "Olly O", role: "kitchen" });
+      check("PATCH name + role works; a phone change is refused (400 phone_locked); an empty patch is 400", r.status === 200 && r.body.staff.name === "Olly O" && r.body.staff.role === "kitchen" && (await call(OWNER, "PATCH", `/restaurants/me/staff/${ord.id}`, { phone: "8800088077" })).body.code === "phone_locked" && (await call(OWNER, "PATCH", `/restaurants/me/staff/${ord.id}`, {})).status === 400);
+      await call(OWNER, "PATCH", `/restaurants/me/staff/${ord.id}`, { name: "Olly Orders", role: "orders" });
+
+      // ---- B) staff log in with their own phone (same OTP flow)
+      const STAFF_TOKEN = (s) => ({ token: signToken({ id: rid, type: "restaurant", staff_id: s.id, role: s.role }) });
+      const KIT = STAFF_TOKEN(kit), MGR = STAFF_TOKEN(mgr), ORD = STAFF_TOKEN(ord);
+      r = await call(null, "POST", "/auth/otp/request", { phone: "8800088012", purpose: "restaurant_login" });
+      await db("otp_verifications").where({ phone: "8800088012", purpose: "restaurant_login" }).delete(); // the one just issued: use a code we know
+      check("a staff phone can request a restaurant_login OTP; an unknown phone still can't (404)", r.status === 200 && (await call(null, "POST", "/auth/otp/request", { phone: "8800088555", purpose: "restaurant_login" })).status === 404);
+      await db("otp_verifications").insert({ phone: "8800088012", otp_hash: await otpU.hashOtp("246810"), purpose: "restaurant_login", expires_at: new Date(Date.now() + 60000), verified: false, attempt_count: 0 });
+      r = await call(null, "POST", "/auth/otp/verify", { phone: "8800088012", otp: "246810", purpose: "restaurant_login" });
+      const jwtLogin = require("jsonwebtoken").decode(r.body.token);
+      check("verify -> the KITCHEN's token (id = restaurant id) with staff_id + role; user carries role + permissions; last_login_at stamped", r.status === 200 && jwtLogin.id === rid && jwtLogin.type === "restaurant" && jwtLogin.staff_id === kit.id && jwtLogin.role === "kitchen" && r.body.user.name === "Kim Kitchen" && r.body.user.permissions.join() === "orders,menu,availability" && (await db("restaurant_staff").where({ id: kit.id }).first()).last_login_at !== null);
+      await db("otp_verifications").where({ phone: "8800088001", purpose: "restaurant_login" }).delete();
+      await db("otp_verifications").insert({ phone: "8800088001", otp_hash: await otpU.hashOtp("135791"), purpose: "restaurant_login", expires_at: new Date(Date.now() + 60000), verified: false, attempt_count: 0 });
+      r = await call(null, "POST", "/auth/otp/verify", { phone: "8800088001", otp: "135791", purpose: "restaurant_login" });
+      check("the owner's login is unchanged (no staff_id in the token) and now says role owner + permissions", r.status === 200 && !require("jsonwebtoken").decode(r.body.token).staff_id && r.body.user.role === "owner" && r.body.user.permissions.includes("staff"));
+
+      // ---- C) permissions enforced on every route
+      r = await call(KIT, "GET", "/restaurants/me");
+      check("GET /restaurants/me for staff: role + permissions + a `me` block; bank / documents hidden; the agreement never asked of staff", r.status === 200 && r.body.me.role === "kitchen" && r.body.me.is_owner === false && r.body.me.name === "Kim Kitchen" && r.body.restaurant.permissions.length === 3 && r.body.restaurant.bank_account === null && r.body.restaurant.documents === null && r.body.restaurant.agreementRequired === false && r.body.restaurant.id === rid);
+      r = await call(OWNER, "GET", "/restaurants/me");
+      check("GET /restaurants/me for the owner: role owner, everything there", r.body.me.is_owner === true && r.body.me.role === "owner" && r.body.restaurant.permissions.includes("bank") && "bank_account" in r.body.restaurant);
+      r = await call(KIT, "GET", "/auth/session");
+      check("GET /auth/session for staff names the person, not the kitchen", r.status === 200 && r.body.user.name === "Kim Kitchen" && r.body.user.staff_id === kit.id && r.body.user.role === "kitchen" && r.body.user.id === rid);
+      const kitchenRoutes = [["GET", "/orders"], ["GET", "/restaurants/me/menu"], ["PATCH", "/restaurants/me/availability", { online: true }]];
+      const kitOk = await Promise.all(kitchenRoutes.map((x) => call(KIT, x[0], x[1], x[2])));
+      check("kitchen staff: orders, menu and availability work", kitOk.every((x) => x.status === 200));
+      const kitNo = await Promise.all([["GET", "/restaurants/me/sales"], ["GET", "/restaurants/me/payouts"], ["POST", "/restaurants/me/downloads", { kind: "sales", format: "csv" }], ["PUT", "/restaurants/me/bank-account", {}], ["GET", "/restaurants/me/ratings"], ["GET", "/restaurants/me/support-tickets"], ["GET", "/restaurants/me/staff"], ["POST", "/restaurants/me/staff", { name: "No Way", phone: "8800088098", role: "orders" }], ["POST", "/restaurants/me/accept-agreement"]].map((x) => call(KIT, x[0], x[1], x[2])));
+      check("kitchen staff are refused sales, payouts, downloads, bank, ratings, support, staff and the agreement: 403 permission_denied", kitNo.every(denied));
+      const ordNo = await Promise.all([["GET", "/restaurants/me/menu"], ["PATCH", "/restaurants/me/availability", { online: true }], ["PATCH", `/restaurants/${rid}/items/${dish88}/availability`, { is_available: true }], ["POST", "/items", { name: "Zzz", category_id: cat88 }], ["POST", "/restaurants/me/categories", { name: "Zzz Cat" }]].map((x) => call(ORD, x[0], x[1], x[2])));
+      check("an order handler is refused the menu, availability, the stock switch, item creation and categories", ordNo.every(denied) && (await call(ORD, "GET", "/orders")).status === 200);
+      const mgrOk = await Promise.all([["GET", "/restaurants/me/sales"], ["GET", "/restaurants/me/payouts"], ["GET", "/restaurants/me/ratings"], ["GET", "/restaurants/me/support-tickets"], ["GET", "/restaurants/me/menu"], ["GET", "/restaurants/me/dashboard"]].map((x) => call(MGR, x[0], x[1], x[2])));
+      check("a manager gets sales, payouts, ratings, support, menu and the dashboard", mgrOk.every((x) => x.status === 200));
+      const mgrNo = await Promise.all([["PUT", "/restaurants/me/bank-account", {}], ["GET", "/restaurants/me/staff"], ["POST", "/restaurants/me/accept-agreement"]].map((x) => call(MGR, x[0], x[1], x[2])));
+      check("a manager is refused the bank account, staff management and the agreement", mgrNo.every(denied));
+      r = await call(OWNER, "PUT", "/restaurants/me/bank-account", {});
+      check("the owner passes the gate on the bank account (a bad form is 400, not 403)", r.status === 400);
+      const gate = requireAuth(["restaurant"]); // a route that names no permission
+      let gated = null; await gate({ headers: { authorization: `Bearer ${KIT.token}` } }, { status: (c) => ({ json: (b) => { gated = { c, b }; } }) }, () => { gated = "passed"; });
+      let ownerPassed = null; await gate({ headers: { authorization: `Bearer ${OWNER.token}` } }, { status: () => ({ json: () => { ownerPassed = false; } }) }, () => { ownerPassed = true; });
+      check("a route that names no permission is closed to staff (secure by default) and open to the owner", gated && gated.c === 403 && gated.b.code === "permission_denied" && ownerPassed === true);
+      check("logout still works for staff", (await call(KIT, "POST", "/auth/logout", {})).status === 200);
+
+      // ---- D) audit: who at the kitchen did what
+      const mkOrder = async (f = {}) => (await db("orders").insert({ customer_id: (await db("users").insert({ name: "Biz Cust", phone: `88000${Math.floor(10000 + Math.random() * 89999)}` }))[0], restaurant_id: rid, delivery_address: "Addr", delivery_lat: 26.2, delivery_lng: 91.2, item_total: 100, grand_total: 100, payment_method: "cod", status: "placed", ...f }))[0];
+      const o1 = await mkOrder();
+      await call(KIT, "POST", `/orders/${o1}/acknowledge`);
+      await call(ORD, "POST", `/orders/${o1}/accept`, {});
+      await call(OWNER, "POST", `/orders/${o1}/start-preparing`);
+      await call(MGR, "POST", `/orders/${o1}/mark-ready`);
+      r = await call(SA, "GET", `/admin/orders/${o1}`);
+      check("admin order detail: kitchen_actions says who did what (acknowledged, accepted, started preparing, ready), the owner as 'Owner'", r.status === 200 && r.body.kitchen_actions.map((a) => `${a.action}:${a.by}`).join() === "acknowledged:Kim Kitchen,accepted:Olly Orders,started_preparing:Owner,ready:Mina Manager" && r.body.kitchen_actions[0].staff_id === kit.id && r.body.kitchen_actions[2].staff_id === null);
+      const o2 = await mkOrder();
+      await call(MGR, "POST", `/orders/${o2}/reject`);
+      check("a reject is recorded with the person too", (await db("order_kitchen_actions").where({ order_id: o2, action: "rejected", staff_id: mgr.id }).first()) !== undefined);
+
+      // ---- E) pushes reach the right people; the history logs them
+      const tokens = { owner: "ExponentPushToken[biz88-owner]", mgr: "ExponentPushToken[biz88-mgr]", kit: "ExponentPushToken[biz88-kit]", ord: "ExponentPushToken[biz88-ord]" };
+      for (const [who, t] of [[OWNER, tokens.owner], [MGR, tokens.mgr], [KIT, tokens.kit], [ORD, tokens.ord]]) await call(who, "POST", "/notifications/register-device", { token: t, platform: "android" });
+      check("device tokens are stored per person (owner = null staff_id)", (await db("device_tokens").where({ owner_type: "restaurant", owner_id: rid }).whereNull("staff_id").count({ n: "*" }).first()).n === 1 && (await db("device_tokens").where({ token: tokens.kit }).first()).staff_id === kit.id);
+      await push.sendToOwner("restaurant", rid, { title: "Payout paid", body: "Rs 500 paid", data: { type: "t88_payout" }, permission: "payouts" });
+      check("a push for 'payouts' reaches the owner and the manager only", expoSent.slice().sort().join() === [tokens.owner, tokens.mgr].sort().join());
+      expoSent.length = 0;
+      await push.sendToOwner("restaurant", rid, { title: "New order", body: "Order #1", data: { type: "t88_order" } });
+      check("an order push (default permission) reaches every person whose role has 'orders'", expoSent.slice().sort().join() === Object.values(tokens).sort().join());
+      expoSent.length = 0;
+      await push.sendToOwner("restaurant", rid, { title: "Bank changed", body: "Bank", data: { type: "t88_bank" }, permission: "bank" });
+      check("a push for 'bank' reaches the owner only", expoSent.join() === tokens.owner);
+      expoSent.length = 0;
+      const o3 = await mkOrder();
+      const before = (await db("restaurant_notifications").where({ restaurant_id: rid }).count({ n: "*" }).first()).n;
+      await orderPush.newOrderForRestaurant(o3);
+      await orderPush.newOrderForRestaurant(o3, { reminder: true });
+      await orderPush.newOrderForRestaurant(o3, { reminder: true });
+      check("a new order is logged once; its reminders re-send the push but are not logged again", (await db("restaurant_notifications").where({ restaurant_id: rid }).count({ n: "*" }).first()).n === before + 1 && expoSent.length === 12);
+      r = await call(OWNER, "GET", "/restaurants/me/notifications");
+      const titles = r.body.notifications.map((n) => n.title);
+      check("owner's history: newest first, with type/title/body/data/created_at/read_at and an unread count", r.status === 200 && titles[0] === "New order received!" && titles.includes("Payout paid") && titles.includes("Bank changed") && r.body.notifications[0].type === "new_order" && r.body.notifications[0].data.orderId === o3 && r.body.notifications[0].read_at === null && r.body.unread_count === r.body.notifications.length);
+      r = await call(KIT, "GET", "/restaurants/me/notifications");
+      const kt = r.body.notifications.map((n) => n.title);
+      check("a staff member sees only the pushes their role could receive (no payout, no bank)", r.status === 200 && kt.includes("New order received!") && !kt.includes("Payout paid") && !kt.includes("Bank changed"));
+      await db("restaurant_notifications").insert({ restaurant_id: rid, type: "old", title: "Ancient", body: "x", permission: "orders", created_at: new Date(Date.now() - 31 * 86400000) });
+      r = await call(OWNER, "GET", "/restaurants/me/notifications");
+      check("only 30 days of history are returned", !r.body.notifications.some((n) => n.title === "Ancient"));
+      const firstId = r.body.notifications[0].id;
+      r = await call(OWNER, "POST", "/restaurants/me/notifications/read", { ids: [firstId] });
+      const ownerAfter = await call(OWNER, "GET", "/restaurants/me/notifications");
+      const kitAfter = await call(KIT, "GET", "/restaurants/me/notifications");
+      check("marking ids read is per person: the owner's unread drops by one, the staff member's does not", r.status === 200 && r.body.marked === 1 && ownerAfter.body.notifications.find((n) => n.id === firstId).read_at !== null && kitAfter.body.notifications.find((n) => n.id === firstId).read_at === null);
+      r = await call(KIT, "POST", "/restaurants/me/notifications/read", {});
+      check("read with no ids marks everything this person can see; unread_count 0", r.status === 200 && r.body.unread_count === 0 && (await call(KIT, "GET", "/restaurants/me/notifications")).body.unread_count === 0 && (await call(OWNER, "GET", "/restaurants/me/notifications")).body.unread_count > 0);
+      r = await call(OWNER, "GET", "/restaurants/me/notifications?limit=2");
+      check("paging: limit + next_before", r.body.notifications.length === 2 && r.body.next_before === r.body.notifications[1].id && (await call(OWNER, "GET", `/restaurants/me/notifications?limit=2&before=${r.body.next_before}`)).body.notifications.every((n) => n.id < r.body.next_before) && (await call(OWNER, "POST", "/restaurants/me/notifications/read", { ids: ["x"] })).status === 400);
+
+      // ---- F) switching a person off ends their session at once, drops their devices, and frees nothing until removed
+      r = await call(OWNER, "PATCH", `/restaurants/me/staff/${kit.id}`, { active: false });
+      const afterOff = await call(KIT, "GET", "/orders");
+      check("switched off: their token is refused at once (401 account_disabled), their phones stop getting pushes, they can't log in", r.status === 200 && r.body.staff.active === false && afterOff.status === 401 && afterOff.body.code === "account_disabled" && (await db("device_tokens").where({ token: tokens.kit }).first()) === undefined && (await call(null, "POST", "/auth/otp/request", { phone: "8800088012", purpose: "restaurant_login" })).status === 403);
+      await call(OWNER, "PATCH", `/restaurants/me/staff/${kit.id}`, { active: true });
+      check("switched back on: the same token works again", (await call(KIT, "GET", "/orders")).status === 200);
+      r = await call(OWNER, "DELETE", `/restaurants/me/staff/${kit.id}`);
+      const reAdded = await add("Kim Again", "8800088012", "kitchen");
+      const KITB = STAFF_TOKEN(reAdded.body.staff);
+      check("removed: the token dies, the phone is free again, past actions keep their name", r.status === 200 && (await call(KIT, "GET", "/orders")).status === 401 && reAdded.status === 201 && (await call(SA, "GET", `/admin/orders/${o1}`)).body.kitchen_actions[0].by === "Kim Kitchen");
+      for (let i = 0; i < 7; i++) await db("restaurant_staff").insert({ restaurant_id: rid, name: `Filler ${i}`, phone: `88000889${i}0`, role: "orders" });
+      check("a kitchen can have at most 10 staff (409 staff_limit)", (await add("One More", "8800088990", "orders")).body.code === "staff_limit");
+
+      // ---- G) special instructions, dish photos
+      const [cust] = await db("users").insert({ name: "Note Customer", phone: "8800088201" });
+      const CUST = { token: signToken({ id: cust, type: "customer" }) };
+      const place = async (extra) => { const res = fakeRes(); await orderController.placeOrder(fakeReq({ items: [{ item_id: dish88, quantity: 2 }], delivery_lat: 26.2001, delivery_lng: 91.2001, delivery_address: "Note Address", payment_method: "cod", ...extra }, {}, { id: cust, type: "customer" }), res); return res; };
+      check("a note over 200 characters -> 400, not text -> 400", (await call(CUST, "POST", "/orders", { items: [{ item_id: dish88, quantity: 1 }], delivery_lat: 26.2001, delivery_lng: 91.2001, delivery_address: "A", payment_method: "cod", special_instructions: "x".repeat(201) })).status === 400 && (await call(CUST, "POST", "/orders", { items: [{ item_id: dish88, quantity: 1 }], delivery_lat: 26.2001, delivery_lng: 91.2001, delivery_address: "A", payment_method: "cod", special_instructions: 42 })).status === 400);
+      const placed = await place({ special_instructions: "  No onion. Less spicy.  " });
+      const noteOrder = placed.body && placed.body.order;
+      check("POST /orders keeps the note (trimmed) and the customer gets it back", placed.statusCode === 201 && noteOrder && noteOrder.special_instructions === "No onion. Less spicy.");
+      if (noteOrder) {
+        r = await call(OWNER, "GET", `/orders/${noteOrder.id}`);
+        check("the kitchen's order detail carries the note and each line's dish photo (image_url)", r.status === 200 && r.body.order.special_instructions === "No onion. Less spicy." && r.body.items[0].image_url === "https://img.test/biz88.webp");
+        r = await call(OWNER, "GET", "/orders");
+        const row = r.body.orders.find((x) => x.id === noteOrder.id);
+        check("the kitchen's order list carries the note and the photo too", row && row.special_instructions === "No onion. Less spicy." && row.items[0].image_url === "https://img.test/biz88.webp");
+        r = await call(CUST, "GET", `/orders/${noteOrder.id}`);
+        check("the customer sees their own note", r.body.order.special_instructions === "No onion. Less spicy.");
+        r = await call(SA, "GET", `/admin/orders/${noteOrder.id}`);
+        check("admin sees the note", r.body.order.special_instructions === "No onion. Less spicy.");
+        const riderTok = { token: signToken({ id: riderId, type: "rider" }) };
+        await db("orders").where({ id: noteOrder.id }).update({ rider_id: riderId, status: "picked_up" });
+        r = await call(riderTok, "GET", `/orders/${noteOrder.id}`);
+        const rl = await call(riderTok, "GET", "/orders");
+        check("a rider never gets the note (detail and list)", r.status === 200 && !("special_instructions" in r.body.order) && rl.body.orders.every((x) => !("special_instructions" in x)));
+        await db("orders").where({ id: noteOrder.id }).update({ status: "delivered", delivered_at: new Date(), restaurant_rating_skipped: true });
+        const again = await call(CUST, "POST", `/orders/${noteOrder.id}/reorder`, { delivery_lat: 26.2001, delivery_lng: 91.2001, delivery_address: "Note Address" });
+        check("a reorder carries the same note unless a new one is sent", again.status === 201 && again.body.order.special_instructions === "No onion. Less spicy.");
+      }
+      const blank = await place({ special_instructions: "   " });
+      check("a blank note is stored as null", blank.statusCode === 201 && blank.body.order.special_instructions === null);
+
+      // ---- H) temporary closure, status history
+      const closureCall = (b, who = OWNER) => call(who, "PATCH", "/restaurants/me/availability", b);
+      const inH = (h) => new Date(Date.now() + h * 3600000).toISOString();
+      check("closure errors: until in the past / before from / over 30 days / bad reason / not an object / nothing sent", (await closureCall({ closure: { until: inH(-1) } })).body.code === "invalid_date" && (await closureCall({ closure: { from: inH(3), until: inH(2) } })).body.code === "invalid_date" && (await closureCall({ closure: { until: inH(24 * 31) } })).body.code === "closure_too_long" && (await closureCall({ closure: { until: inH(2), reason: "x".repeat(201) } })).body.code === "invalid_reason" && (await closureCall({ closure: "soon" })).body.code === "invalid_closure" && (await closureCall({})).status === 400);
+      r = await closureCall({ closure: { until: inH(2), reason: "Staff training" } }, MGR);
+      const R = r.body.restaurant;
+      check("a closure -> 200: temporarily_closed, not accepting orders, the closure echoed (from, until, reason, active)", r.status === 200 && R.temporarily_closed === true && R.accepting_orders === false && R.closure.reason === "Staff training" && R.closure.active === true && R.closure.until && R.online === true);
+      const found = await routing.findRestaurantForCart({ items: [{ itemId: dish88, categoryId: cat88 }], customerLat: 26.2001, customerLng: 91.2001 });
+      check("routing skips a kitchen in its closure window", found.match === null);
+      const row = await db("restaurants").where({ id: rid }).first();
+      const st = hours.openStatus([row]);
+      const istOf = (d) => hours.nowMinutesIst(d);
+      check("customers see 'closed, opens at <the closure's end>'", st.closed === true && st.opens_at && [0, 1].some((m) => hours.toMinutes(st.opens_at) === (istOf(row.closed_until) + m) % 1440));
+      check("a closure that starts later or already ended does not close the kitchen yet", hours.isOpenNow({ ...row, closed_from: new Date(Date.now() + 3600000), closed_until: new Date(Date.now() + 7200000) }) === true && hours.isOpenNow({ ...row, closed_from: null, closed_until: new Date(Date.now() - 1000) }) === true && hours.isOpenNow(row) === false && hours.presentClosure({ ...row, closed_until: new Date(Date.now() - 1000) }) === null);
+      r = await closureCall({ closure: null }, OWNER);
+      const found2 = await routing.findRestaurantForCart({ items: [{ itemId: dish88, categoryId: cat88 }], customerLat: 26.2001, customerLng: 91.2001 });
+      check("cancelling reopens the kitchen at once: closure null, accepting orders, routing finds it again", r.body.restaurant.closure === null && r.body.restaurant.temporarily_closed === false && r.body.restaurant.accepting_orders === true && found2.match && found2.match.restaurant.id === rid);
+      await closureCall({ online: false }, KITB);
+      await call(SA, "PATCH", `/admin/restaurants/${rid}`, { is_online: true });
+      r = await call(OWNER, "GET", "/restaurants/me/availability/history");
+      const h = r.body.history;
+      check("availability history: newest first with at / online / source / by / note — admin as 'Fengle', closures as source 'closure', people by name", r.status === 200 && h[0].source === "admin" && h[0].by === "Fengle" && h[0].online === true && h.some((x) => x.source === "kitchen" && x.online === false && x.by === "Kim Again") && h.some((x) => x.source === "closure" && x.online === false && /^Temporary closure until/.test(x.note) && x.by === "Mina Manager") && h.some((x) => x.source === "closure" && x.online === true && x.note === "Temporary closure cancelled" && x.by === "Owner Olu") && h.every((x) => x.at && "note" in x));
+      r = await call(OWNER, "GET", "/restaurants/me/availability/history?limit=1&offset=1");
+      check("history paging", r.body.history.length === 1 && r.body.history[0].id === h[1].id);
+      r = await call(SA, "GET", `/admin/restaurants/${rid}`);
+      check("admin kitchen detail shows the staff list (read-only) and any closure", r.body.staff.length >= 4 && r.body.staff[0].phone && r.body.restaurant.closure === null);
+      r = await call(SUP, "GET", `/admin/restaurants/${rid}/staff`);
+      check("GET /admin/restaurants/:id/staff: every admin role, read-only", r.status === 200 && r.body.staff.some((s) => s.name === "Mina Manager") && (await call(SUP, "GET", "/admin/restaurants/999999/staff")).status === 404);
+      r = await call(SA, "POST", "/admin/restaurants", { name: "Clash Kitchen", phone: "8800088011", address: "x", lat: 26.1, lng: 91.1, category_ids: [cat88] });
+      check("admin onboarding refuses a phone a staff member already uses (409 phone_taken)", r.status === 409 && r.body.code === "phone_taken");
+
+      // ---- I) dashboard
+      r = await call(OWNER, "GET", "/restaurants/me/dashboard");
+      const d = r.body;
+      check("GET /restaurants/me/dashboard (owner): waiting orders, today by status, today vs yesterday, with money", r.status === 200 && typeof d.waiting_orders === "number" && d.by_status && "placed" in d.by_status && d.today.orders_received >= 1 && "earnings" in d.today && "earnings" in d.vs_yesterday_percent && d.date && "orders_received" in d.yesterday);
+      r = await call(KITB, "GET", "/restaurants/me/dashboard");
+      check("a role without 'payouts' gets the order counts but never the money", r.status === 200 && !("earnings" in r.body.today) && !("gross_sales" in r.body.today) && !("earnings" in r.body.vs_yesterday_percent));
+      r = await call(KITB, "POST", "/restaurants/me/downloads", { kind: "ledger", format: "csv", from: "2026-12-01", to: "2026-12-02" });
+      check("a role without 'payouts' can't download the payout ledger either", denied(r));
+    } finally {
+      global.fetch = realFetch;
+      await db("admins").where("email", "like", "%@biz88.test").delete();
+      await new Promise((resolve) => server.close(resolve));
+    }
+  }
+
   console.log(`\n=== ${pass} passed, ${fail} failed ===`);
   process.exit(fail > 0 ? 1 : 0);
 }

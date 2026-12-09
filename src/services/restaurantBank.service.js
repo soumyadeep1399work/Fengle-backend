@@ -52,7 +52,7 @@ async function saveForRestaurant(restaurantId, value) {
   });
   if (outcome.changed && !outcome.created) {
     notifyLater(() => sendToOwner("restaurant", restaurantId, {
-      title: "Payout account updated", body: "Your bank / UPI details for payouts were changed. If this wasn't you, contact Fengle right away.", data: { type: "bank_account_updated" },
+      title: "Payout account updated", body: "Your bank / UPI details for payouts were changed. If this wasn't you, contact Fengle right away.", data: { type: "bank_account_updated" }, permission: "bank",
     }));
   }
   return outcome;

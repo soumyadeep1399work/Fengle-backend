@@ -61,6 +61,10 @@ async function createDownload(req, res) {
   const v = await validateDownload(req.auth.id, req.body);
   if (v.error) return res.status(v.status).json({ error: v.error });
   const { kind, format } = req.body;
+  // The sales report needs "reports"; the payout ledger and a payment statement are payout figures and also need "payouts" (the owner has both).
+  if (kind !== "sales" && req.auth.staff_id && !(req.auth.permissions || []).includes("payouts")) {
+    return res.status(403).json({ error: "Your role doesn't allow this action", code: "permission_denied" });
+  }
   const built = await files.build({ restaurantId: req.auth.id, kind, format, params: v.params }); // built once now to get the filename and to refuse an impossible request early
   if (!built) return res.status(404).json({ error: "Nothing to download" });
   const token = signedUrl.sign({ r: req.auth.id, k: kind, f: format, p: v.params }, DOWNLOAD_TTL_SECONDS);
@@ -85,3 +89,14 @@ async function download(req, res) {
 }
 
 module.exports = { sales, payouts, createDownload, download };
+
+/**
+ * GET /restaurants/me/dashboard -> the Home numbers: today's orders by status, today vs yesterday. The money fields (earnings, gross_sales and
+ * their % change) are there only for the owner and staff whose role has "payouts"; everyone else gets the order counts only.
+ */
+async function dashboard(req, res) {
+  const includeMoney = !req.auth.staff_id || (req.auth.permissions || []).includes("payouts");
+  res.json(await reports.dashboard(req.auth.id, { includeMoney }));
+}
+
+module.exports.dashboard = dashboard;

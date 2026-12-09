@@ -46,6 +46,12 @@ const ADMINS = [
   { name: "Staging Ops", email: "ops@staging.fengle.test", role: "ops" },
   { name: "Staging Support", email: "support@staging.fengle.test", role: "support" },
 ];
+// Business-app staff for the first kitchen (9000000101): one person per role, so the permissions can be tried (kitchen staff log in like anyone else).
+const STAFF = [
+  { name: "Staging Manager", phone: "9000000401", role: "manager" },
+  { name: "Staging Kitchen Staff", phone: "9000000402", role: "kitchen" },
+  { name: "Staging Order Handler", phone: "9000000403", role: "orders" },
+];
 const CREDIT = Number(process.env.STAGING_START_CREDIT) || 2000;
 
 async function main() {
@@ -118,8 +124,19 @@ async function main() {
     }
   }
 
+  // 6. staff for the first kitchen
+  const staffKitchen = await db("restaurants").where({ phone: "9000000101" }).first();
+  if (staffKitchen) {
+    for (const s of STAFF) {
+      const existing = await db("restaurant_staff").where({ phone: s.phone }).first();
+      if (existing) await db("restaurant_staff").where({ id: existing.id }).update({ name: s.name, role: s.role, restaurant_id: staffKitchen.id, is_active: true });
+      else await db("restaurant_staff").insert({ restaurant_id: staffKitchen.id, name: s.name, phone: s.phone, role: s.role });
+    }
+  }
+
   console.log(`Staging seed done, centred on (${CENTER.lat}, ${CENTER.lng}):`);
   console.log("  kitchens 9000000101-107, riders 9000000201-203, customers 9000000301-305 (credit Rs " + CREDIT + " each when created)");
+  console.log("  kitchen 9000000101 also has staff: manager 9000000401, kitchen staff 9000000402, order handler 9000000403");
   console.log("  Log in with the phone and DEMO_LOGIN_OTP (these phones must be listed in DEMO_LOGIN_PHONES).");
   process.exit(0);
 }

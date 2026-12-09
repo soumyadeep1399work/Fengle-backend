@@ -8,7 +8,7 @@ const router = express.Router();
 router.post("/otp/request", limits.otpRequest, requestOtp);
 router.post("/otp/verify", limits.otpVerify, verifyOtp);
 router.post("/admin/login", limits.adminLogin, adminLogin);
-router.get("/session", requireAuth(undefined, { allowUnverified: true }), getSession);
-router.post("/logout", requireAuth(undefined, { allowUnverified: true }), logout);
+router.get("/session", requireAuth(undefined, { allowUnverified: true, permission: "*" }), getSession);
+router.post("/logout", requireAuth(undefined, { allowUnverified: true, permission: "*" }), logout);
 
 module.exports = router;

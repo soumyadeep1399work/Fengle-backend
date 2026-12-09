@@ -8,6 +8,9 @@ const { OFFSET_MIN } = require("./reportRange");
  * Kitchen service hours: ONE daily window per kitchen (same every day), in IST (REPORT_TZ_OFFSET_MINUTES).
  * restaurants.opens_at / closes_at are TIME columns; both NULL = always open. closes_at earlier than opens_at is an overnight
  * window (e.g. 18:00 -> 02:00). opens_at === closes_at is rejected on write (it would mean "never" or "always" depending on taste).
+ *
+ * A TEMPORARY CLOSURE (restaurants.closed_from / closed_until, set by the kitchen in the Business app, 2026-12-09) closes the kitchen between
+ * those two instants whatever its switch or hours say, and it reopens by itself: isClosedByClosure is part of isOpenNow.
  */
 
 const HHMM = /^([01]\d|2[0-3]):([0-5]\d)(?::([0-5]\d))?$/;
@@ -59,9 +62,18 @@ function isWithinHours(restaurant, now = new Date()) {
   return true; // equal can't be stored; treat a stray one as always open rather than never
 }
 
-/** Taking orders right now: switched online AND inside its hours. */
+/** Inside a temporary closure right now (from <= now < until; no 'from' = from the moment it was set). */
+function isClosedByClosure(restaurant, now = new Date()) {
+  if (!restaurant.closed_until) return false;
+  const until = new Date(restaurant.closed_until);
+  if (Number.isNaN(until.getTime()) || until <= now) return false;
+  if (restaurant.closed_from && new Date(restaurant.closed_from) > now) return false;
+  return true;
+}
+
+/** Taking orders right now: switched online AND inside its hours AND not temporarily closed. */
 function isOpenNow(restaurant, now = new Date()) {
-  return isOnline(restaurant) && isWithinHours(restaurant, now);
+  return isOnline(restaurant) && isWithinHours(restaurant, now) && !isClosedByClosure(restaurant, now);
 }
 
 /** Minutes until the kitchen next opens (0 if open now, null if it has no hours). */
@@ -69,6 +81,18 @@ function minutesUntilOpen(restaurant, now = new Date()) {
   if (!hasHours(restaurant)) return null;
   if (isWithinHours(restaurant, now)) return 0;
   return (toMinutes(restaurant.opens_at) - nowMinutesIst(now) + DAY_MIN) % DAY_MIN;
+}
+
+/**
+ * Minutes until an ONLINE kitchen that is closed right now takes orders again: the next opening of its hours, or for a temporary closure
+ * the end of the closure (plus the wait for its hours after that). null when that is more than a day away (nothing useful to promise).
+ */
+function minutesUntilReopen(restaurant, now = new Date()) {
+  if (!isClosedByClosure(restaurant, now)) return minutesUntilOpen(restaurant, now);
+  const until = new Date(restaurant.closed_until);
+  const wait = Math.ceil((until.getTime() - now.getTime()) / 60000);
+  const total = wait + (hasHours(restaurant) && !isWithinHours(restaurant, until) ? minutesUntilOpen(restaurant, until) : 0);
+  return total > DAY_MIN ? null : total;
 }
 
 /**
@@ -81,8 +105,11 @@ function openStatus(restaurants, now = new Date()) {
   let best = null;
   for (const r of restaurants) {
     if (!isOnline(r)) continue;
-    const wait = minutesUntilOpen(r, now);
-    if (best === null || wait < best.wait) best = { wait, opens_at: normaliseTime(r.opens_at) };
+    const wait = minutesUntilReopen(r, now);
+    if (wait === null) continue;
+    // A closure can end at any minute, so its reopening time is the instant itself (IST); normal hours reopen at opens_at.
+    const label = isClosedByClosure(r, now) ? toHHMM(nowMinutesIst(new Date(now.getTime() + wait * 60000))) : normaliseTime(r.opens_at);
+    if (best === null || wait < best.wait) best = { wait, opens_at: label };
   }
   return { closed: true, opens_at: best ? best.opens_at : null };
 }
@@ -134,4 +161,13 @@ function presentHours(restaurant, now = new Date()) {
   };
 }
 
-module.exports = { toMinutes, normaliseTime, nowMinutesIst, hasHours, isOnline, isWithinHours, isOpenNow, minutesUntilOpen, openStatus, friendlyTime, closedMessage, validateHoursPatch, presentHours };
+/** The kitchen's current or upcoming temporary closure as { from, until, reason, active } (ISO), or null when none is pending. */
+function presentClosure(restaurant, now = new Date()) {
+  if (!restaurant.closed_until || new Date(restaurant.closed_until) <= now) return null;
+  return {
+    from: restaurant.closed_from ? new Date(restaurant.closed_from).toISOString() : null, until: new Date(restaurant.closed_until).toISOString(),
+    reason: restaurant.closure_reason || null, active: isClosedByClosure(restaurant, now),
+  };
+}
+
+module.exports = { toMinutes, normaliseTime, nowMinutesIst, hasHours, isOnline, isWithinHours, isClosedByClosure, isOpenNow, minutesUntilOpen, minutesUntilReopen, openStatus, presentClosure, friendlyTime, closedMessage, validateHoursPatch, presentHours };

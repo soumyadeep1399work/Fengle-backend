@@ -16,12 +16,12 @@ router.get("/items/search", catalog.searchItems);
 router.get("/items/popular", catalog.getPopularItems);
 router.get("/items/:id/media", require("../controllers/appMedia.controller").listItemMediaPublic); // public: the dish's video / photo slideshow
 router.get("/items/deals", catalog.getDeals); // dishes with an offer running now, biggest saving first
-router.post("/items", requireAuth(["admin", "restaurant"]), staff, catalog.createItem);
-router.patch("/items/:id", requireAuth(["admin", "restaurant"]), staff, catalog.updateItem);
+router.post("/items", requireAuth(["admin", "restaurant"], { permission: "menu" }), staff, catalog.createItem);
+router.patch("/items/:id", requireAuth(["admin", "restaurant"], { permission: "menu" }), staff, catalog.updateItem);
 
 router.patch(
   "/restaurants/:restaurantId/items/:itemId/availability",
-  requireAuth(["restaurant"]),
+  requireAuth(["restaurant"], { permission: "availability" }),
   catalog.setItemAvailability
 );
 

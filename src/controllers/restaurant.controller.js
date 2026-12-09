@@ -10,8 +10,10 @@ const { presentPricing } = require("../utils/pricing");
 const { reviewPartner } = require("../services/partnerVerification.service");
 const partnerDocuments = require("../services/partnerDocuments.service");
 const restaurantBank = require("../services/restaurantBank.service");
-const { validateHoursPatch, presentHours } = require("../utils/serviceHours");
+const { validateHoursPatch, presentHours, presentClosure } = require("../utils/serviceHours");
 const availability = require("../services/restaurantAvailability.service");
+const staffService = require("../services/restaurantStaff.service");
+const { permissionsFor, ROLE_LABELS } = require("../utils/staffRoles");
 const { parseRange, dayKey } = require("../utils/reportRange");
 const kitchenReports = require("../services/kitchenReports.service");
 
@@ -20,6 +22,7 @@ const kitchenReports = require("../services/kitchenReports.service");
 const RESTAURANT_PUBLIC_COLUMNS = [
   "id", "name", "owner_name", "phone", "email", "address", "lat", "lng",
   "radius_km", "commission_rate_percent", "status", "onboarded_by", "created_at", "updated_at", "opens_at", "closes_at", "is_online",
+  "closed_from", "closed_until", "closure_reason",
 ];
 
 /**
@@ -38,6 +41,10 @@ async function onboardRestaurant(req, res) {
   }
   if (!Array.isArray(category_ids) || category_ids.length === 0) {
     return res.status(400).json({ error: "At least one category_id is required" });
+  }
+
+  if (await staffService.phoneInUse(String(phone))) {
+    return res.status(409).json({ error: "That phone number is already used by another kitchen or a staff member", code: "phone_taken" });
   }
 
   const result = await db.transaction(async (trx) => {
@@ -63,6 +70,13 @@ async function onboardRestaurant(req, res) {
   });
 
   res.status(201).json({ restaurant: presentHours(result) });
+}
+
+/** GET /admin/restaurants/:id/staff — { staff: [...] }, read-only. */
+async function listStaffForAdmin(req, res) {
+  const id = Number(req.params.id);
+  if (!Number.isInteger(id) || !(await db("restaurants").where({ id }).first("id"))) return res.status(404).json({ error: "Restaurant not found" });
+  res.json({ staff: await staffService.adminList(id) });
 }
 
 /** GET /admin/restaurants?page=&limit= — each row includes its order_count. */
@@ -184,6 +198,7 @@ async function getRestaurantDetail(req, res) {
   if (!restaurant) return res.status(404).json({ error: "Restaurant not found" });
   restaurant.hasAgreementSelfie = !!restaurant.hasAgreementSelfie;
   Object.assign(restaurant, presentHours(restaurant)); // opens_at / closes_at as "HH:MM" + is_open_now
+  restaurant.closure = presentClosure(restaurant); // a temporary closure the kitchen set (ISO), or null
 
   const categories = await db("restaurant_categories")
     .join("categories", "categories.id", "restaurant_categories.category_id")
@@ -205,6 +220,7 @@ async function getRestaurantDetail(req, res) {
   const bank_account = req.auth && req.auth.role === "support" ? restaurantBank.presentMasked(bankRow) : restaurantBank.presentFull(bankRow);
   const bank_account_history = await restaurantBank.historyFor(db, id);
   const availability_history = await availability.historyFor(db, id);
+  const staff = await staffService.adminList(id); // read-only: the people the owner added (name, role, active, last login)
 
   res.json({
     restaurant,
@@ -215,6 +231,7 @@ async function getRestaurantDetail(req, res) {
     bank_account,
     bank_account_history,
     availability_history,
+    staff,
   });
 }
 
@@ -227,6 +244,10 @@ async function getRestaurantDetail(req, res) {
 async function getMyRestaurant(req, res) {
   const restaurant = await db("restaurants").where({ id: req.auth.id }).first();
   if (!restaurant) return res.status(404).json({ error: "Restaurant not found" });
+  // Who is asking: the owner, or a staff member (their role's permissions decide what the app shows; the server enforces them on every route).
+  const isStaff = Boolean(req.auth.staff_id);
+  const permissions = req.auth.permissions || permissionsFor("owner");
+  const can = (permission) => permissions.includes(permission);
 
   const categories = await db("restaurant_categories")
     .join("categories", "categories.id", "restaurant_categories.category_id")
@@ -244,13 +265,18 @@ async function getMyRestaurant(req, res) {
       address: restaurant.address,
       status: restaurant.status,
       categories,
-      agreementRequired: agreementRequired(restaurant),
+      agreementRequired: isStaff ? false : agreementRequired(restaurant), // staff never sign: the kitchen did, through its owner
       verificationStatus: restaurant.verification_status,
       verificationDeniedReason: restaurant.verification_denied_reason,
-      documents: (await partnerDocuments.summariesFor("restaurant", [restaurant.id])).get(restaurant.id),
-      documentsPortalUrl: partnerDocuments.PORTAL_URL,
-      bank_account: restaurantBank.presentMasked(await restaurantBank.getRow(db, restaurant.id)),
+      documents: can("documents") ? (await partnerDocuments.summariesFor("restaurant", [restaurant.id])).get(restaurant.id) : null,
+      documentsPortalUrl: can("documents") ? partnerDocuments.PORTAL_URL : null,
+      bank_account: can("bank") ? restaurantBank.presentMasked(await restaurantBank.getRow(db, restaurant.id)) : null,
       ...availability.presentForKitchen(restaurant),
+      role: req.auth.role || "owner", permissions,
+    },
+    me: {
+      staff_id: isStaff ? Number(req.auth.staff_id) : null, is_owner: !isStaff, role: req.auth.role || "owner", role_label: ROLE_LABELS[req.auth.role || "owner"],
+      name: isStaff ? req.auth.staff_name : restaurant.owner_name || restaurant.name, phone: isStaff ? req.auth.staff_phone : restaurant.phone, permissions,
     },
   });
 }
@@ -294,10 +320,28 @@ async function getMyRatings(req, res) {
  * can still be accepted; nothing is cancelled. Logging out does not change it.
  */
 async function setMyAvailability(req, res) {
-  const { online } = req.body || {};
-  if (typeof online !== "boolean") return res.status(400).json({ error: "online must be true or false" });
-  await availability.setOnline(req.auth.id, online, { changedBy: "restaurant" });
+  const { online, closure } = req.body || {};
+  const staffId = req.auth.staff_id ? Number(req.auth.staff_id) : null;
+  if (online === undefined && closure === undefined) return res.status(400).json({ error: "online (true/false) or closure ({ from?, until, reason? } or null) is required" });
+  if (online !== undefined && typeof online !== "boolean") return res.status(400).json({ error: "online must be true or false" });
+  let parsed;
+  if (closure !== undefined && closure !== null) {
+    if (typeof closure !== "object" || Array.isArray(closure)) return res.status(400).json({ error: "closure must be { from?, until, reason? } or null", code: "invalid_closure" });
+    try { parsed = availability.validateClosure(closure); } catch (err) {
+      if (err instanceof availability.ClosureError) return res.status(err.status).json({ error: err.message, code: err.code });
+      throw err;
+    }
+  }
+  if (online !== undefined) await availability.setOnline(req.auth.id, online, { changedBy: "restaurant", staffId });
+  if (closure !== undefined) await availability.setClosure(req.auth.id, parsed || null, { staffId });
   return getMyRestaurant(req, res);
+}
+
+/** GET /restaurants/me/availability/history?limit=&offset= -> { history: [{ id, at, online, source: kitchen|admin|closure, by, note }] }, newest first. */
+async function getMyAvailabilityHistory(req, res) {
+  const limit = Math.min(Math.max(parseInt(req.query.limit, 10) || 30, 1), 100);
+  const offset = Math.max(parseInt(req.query.offset, 10) || 0, 0);
+  res.json({ history: await availability.historyForKitchen(req.auth.id, { limit, offset }), limit, offset });
 }
 
 /**
@@ -584,6 +628,6 @@ async function addMyCategory(req, res) {
 
 module.exports = {
   onboardRestaurant, listRestaurants, updateRestaurant, addRestaurantCategory, removeRestaurantCategory, getRestaurantDetail,
-  getMyRestaurant, getMyRatings, setMyAvailability, putMyBankAccount, getMyMenu, getCategoryOptions, addMyCategory,
+  getMyRestaurant, getMyRatings, setMyAvailability, getMyAvailabilityHistory, listStaffForAdmin, putMyBankAccount, getMyMenu, getCategoryOptions, addMyCategory,
   acceptRestaurantAgreement, getRestaurantAgreementSelfie, reviewRestaurantVerification,
 };

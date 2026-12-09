@@ -1,5 +1,6 @@
 const db = require("../config/db");
 const { verifyToken } = require("../utils/jwt");
+const { permissionsFor } = require("../utils/staffRoles");
 
 const PARTNER_TABLES = { restaurant: "restaurants", rider: "riders" };
 
@@ -14,9 +15,15 @@ const PARTNER_TABLES = { restaurant: "restaurants", rider: "riders" };
  * registration) opt out with `{ allowUnverified: true }`.
  *
  * @param {Array<'customer'|'restaurant'|'rider'|'admin'>} [allowedTypes] - restrict to specific user types
- * @param {{ allowUnverified?: boolean }} [options]
+ * Kitchen STAFF (Business app, 2026-12-09) hold the kitchen's token (id = restaurant id) plus `staff_id`. Their row is re-read on every
+ * request (a person switched off or removed is locked out at once, 401 account_disabled), the role gives `req.auth.permissions`, and the
+ * route must name the permission it needs: `{ permission: "orders" }`. A staff token without it gets 403 permission_denied; a route that
+ * names none is closed to staff (secure by default); "*" lets any signed-in person in. The owner has every permission and is never gated.
+ * The option is ignored for every other token type, so a route shared with customers/riders/admins is unaffected.
+ *
+ * @param {{ allowUnverified?: boolean, permission?: string }} [options]
  */
-function requireAuth(allowedTypes, { allowUnverified = false } = {}) {
+function requireAuth(allowedTypes, { allowUnverified = false, permission } = {}) {
   return async (req, res, next) => {
     const header = req.headers.authorization || "";
     const token = header.startsWith("Bearer ") ? header.slice(7) : null;
@@ -47,6 +54,29 @@ function requireAuth(allowedTypes, { allowUnverified = false } = {}) {
         decoded.role = admin.role;
       } catch (err) {
         return next(err);
+      }
+    }
+
+    if (decoded.type === "restaurant") {
+      if (decoded.staff_id) {
+        try {
+          const staff = await db("restaurant_staff").where({ id: decoded.staff_id, restaurant_id: decoded.id }).first();
+          if (!staff || !staff.is_active) {
+            return res.status(401).json({ error: "This staff account has been switched off. Ask the kitchen owner.", code: "account_disabled" });
+          }
+          decoded.role = staff.role;
+          decoded.staff_name = staff.name;
+          decoded.staff_phone = staff.phone;
+          decoded.permissions = permissionsFor(staff.role);
+        } catch (err) {
+          return next(err);
+        }
+        if (!permission || (permission !== "*" && !decoded.permissions.includes(permission))) {
+          return res.status(403).json({ error: "Your role doesn't allow this action", code: "permission_denied" });
+        }
+      } else {
+        decoded.role = "owner";
+        decoded.permissions = permissionsFor("owner");
       }
     }
 

@@ -9,6 +9,7 @@ const { scrubDeliveryOtp, completeDelivery, codAmountError } = require("./order.
 const { partnerMeetsDocuments } = require("../services/partnerDocuments.service");
 const { notifyLater } = require("../services/push.service");
 const orderPush = require("../services/orderNotifications.service");
+const kitchenStaff = require("../services/restaurantStaff.service");
 
 const ORDER_STATUSES = ["placed", "accepted", "picked_up", "on_the_way", "delivered", "cancelled"];
 const PAYMENT_METHODS = ["upi", "card", "netbanking", "cod", "wallet"];
@@ -144,6 +145,7 @@ async function getOrder(req, res) {
 
   res.json({
     order: safeOrder, customer, restaurant, rider, items: visibleItems, wallet_ledger: walletLedger, delivered_override: await deliveredOverride(id), refunds: await refunds.forOrder(id),
+    kitchen_actions: await kitchenStaff.actionsForOrder(id), // who at the kitchen acknowledged / accepted / rejected / started / marked ready (null person = the owner)
     // Refund to the original payment method (super_admin starts it): the list with its admin details, and whether one can be started now.
     source_refunds: (await sourceRefunds.rowsForOrder(id)).map(sourceRefunds.presentForAdmin),
     ...(await sourceRefunds.eligibility(order)),

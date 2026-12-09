@@ -36,7 +36,7 @@ async function getInRangeRestaurants(lat, lng, categoryId, { includeOffline = fa
       .join("restaurant_categories", "restaurants.id", "restaurant_categories.restaurant_id")
       .andWhere("restaurant_categories.category_id", categoryId);
   }
-  const restaurants = await query.select("restaurants.id", "restaurants.lat", "restaurants.lng", "restaurants.opens_at", "restaurants.closes_at", "restaurants.is_online");
+  const restaurants = await query.select("restaurants.id", "restaurants.lat", "restaurants.lng", "restaurants.opens_at", "restaurants.closes_at", "restaurants.is_online", "restaurants.closed_from", "restaurants.closed_until");
   return restaurants.filter((r) => haversineDistanceKm(Number(lat), Number(lng), Number(r.lat), Number(r.lng)) <= CATALOG_RANGE_KM);
 }
 
@@ -60,7 +60,7 @@ async function getCategoryItemsWithAvailability(lat, lng, categoryId, now = new 
     .andWhere("restaurants.status", "active")
     .andWhere("restaurants.verification_status", "approved")
     .modify((qb) => applyDocumentsGate(qb, "restaurants.documents_valid_until"));
-  const all = await query.select("restaurants.id", "restaurants.lat", "restaurants.lng", "restaurants.opens_at", "restaurants.closes_at", "restaurants.is_online");
+  const all = await query.select("restaurants.id", "restaurants.lat", "restaurants.lng", "restaurants.opens_at", "restaurants.closes_at", "restaurants.is_online", "restaurants.closed_from", "restaurants.closed_until");
   if (all.length === 0) return [];
   const byId = new Map(all.map((k) => [k.id, { ...k, distanceKm: haversineDistanceKm(Number(lat), Number(lng), Number(k.lat), Number(k.lng)) }]));
   const rows = await db("items")

@@ -14,6 +14,9 @@ const { shortArea } = require("./orderNotifications.service");
  */
 
 const FIELDS = ["delivery_building", "delivery_landmark", "delivery_instructions"];
+// The customer's note to the KITCHEN ("No onion. Less spicy.", Business app 2026-12-09), <= 200 characters. Unlike the delivery details above it is
+// for the kitchen: the customer, the kitchen and admin see it, a rider does not (it is not part of FIELDS, so forRider never carries it).
+const NOTE_LIMIT = 200;
 const LIMITS = { delivery_building: 120, delivery_landmark: 120, delivery_instructions: 250 };
 const LABELS = { delivery_building: "Flat / building / floor", delivery_landmark: "Landmark", delivery_instructions: "Delivery instructions" };
 const RIDER_VISIBLE_STATUSES = ["picked_up", "on_the_way"];
@@ -30,7 +33,17 @@ function validateInput(body) {
     if (t.length > LIMITS[f]) return { error: `${LABELS[f]} can be at most ${LIMITS[f]} characters` };
     value[f] = t === "" ? null : t;
   }
+  const note = b.special_instructions;
+  if (note === undefined || note === null) value.special_instructions = null;
+  else if (typeof note !== "string") return { error: "Special instructions must be text" };
+  else if (note.trim().length > NOTE_LIMIT) return { error: `Special instructions can be at most ${NOTE_LIMIT} characters` };
+  else value.special_instructions = note.trim() === "" ? null : note.trim();
   return { value };
+}
+
+/** The note to the kitchen from the stored order row, for the customer's, the kitchen's and admin's reads. */
+function noteOf(order) {
+  return { special_instructions: order.special_instructions ?? null };
 }
 
 const round2 = (n) => (n === null || n === undefined || n === "" || !Number.isFinite(Number(n)) ? null : Number(Number(n).toFixed(2)));
@@ -59,4 +72,4 @@ function forRider(order, customer) {
   };
 }
 
-module.exports = { FIELDS, LIMITS, validateInput, forCustomer, forRider, RIDER_VISIBLE_STATUSES };
+module.exports = { FIELDS, LIMITS, NOTE_LIMIT, validateInput, noteOf, forCustomer, forRider, RIDER_VISIBLE_STATUSES };

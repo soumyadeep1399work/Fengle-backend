@@ -26,6 +26,7 @@ const riderDispatch = require("../services/riderDispatch.service");
 const riderArrival = require("../services/riderArrival.service");
 const routeDistance = require("../services/routeDistance.service");
 const customerDetails = require("../services/customerDetails.service");
+const kitchenStaff = require("../services/restaurantStaff.service");
 const { closedMessage } = require("../utils/serviceHours");
 
 const MIN_ORDER_VALUE = 50;
@@ -200,7 +201,7 @@ async function placeOrder(req, res) {
     const result = await withPaymentOrder(order, payment_method);
     if (result.error) return res.status(result.status).json({ error: result.error });
     announceNewOrder(result.order);
-    const responseOrder = { ...withCancelInfo(result.order), ...customerDetails.forCustomer(result.order) }; // the customer gets their own delivery details back
+    const responseOrder = { ...withCancelInfo(result.order), ...customerDetails.forCustomer(result.order), ...customerDetails.noteOf(result.order) }; // the customer gets their own delivery details back
     if (couponError) responseOrder.couponError = couponError; // order still placed — an invalid code just doesn't discount it
     return res.status(201).json({ ...result, order: responseOrder });
   }
@@ -230,7 +231,7 @@ async function placeOrder(req, res) {
         message: coupon_code
           ? "These items are being sent as two separate orders since no single kitchen could prepare both. The coupon could not be applied to a split order."
           : "These items are being sent as two separate orders since no single kitchen could prepare both.",
-        orders: results.map((r) => ({ ...r, order: { ...withCancelInfo(r.order), ...customerDetails.forCustomer(r.order) } })),
+        orders: results.map((r) => ({ ...r, order: { ...withCancelInfo(r.order), ...customerDetails.forCustomer(r.order), ...customerDetails.noteOf(r.order) } })),
       });
     }
   }
@@ -568,6 +569,7 @@ async function acceptOrder(req, res) {
   });
 
   await markKitchenAcknowledged(id, "accept"); // accepting is also a response: it silences the alarm and stamps the reaction time
+  await kitchenStaff.logAction(req.auth, id, "accepted"); // who at the kitchen did it (admin audit)
   await autoAssignRider(id);
   notifyLater(() => orderPush.orderAccepted(id, order.payment_status === "paid" ? refundAmount : 0));
 
@@ -590,6 +592,7 @@ async function acknowledgeOrder(req, res) {
   const order = Number.isInteger(id) ? await db("orders").where({ id, restaurant_id: req.auth.id }).first() : null;
   if (!order || !orderPush.isVisibleToRestaurant(order)) return res.status(404).json({ error: "Order not found" });
   await markKitchenAcknowledged(id, "alert");
+  await kitchenStaff.logAction(req.auth, id, "acknowledged");
   res.json({ order: stripInternalOrderFields(await db("orders").where({ id }).first()) });
 }
 
@@ -605,6 +608,7 @@ async function startPreparing(req, res) {
   if (order.status !== "accepted") return res.status(409).json({ error: "Order must be accepted before preparation can start" });
 
   await db("orders").where({ id }).update({ preparation_started_at: new Date() });
+  await kitchenStaff.logAction(req.auth, id, "started_preparing");
   res.json({ message: "Preparation started" });
 }
 
@@ -621,7 +625,10 @@ async function markReady(req, res) {
   if (Number(order.restaurant_id) !== Number(req.auth.id)) return res.status(403).json({ error: "Not your order" });
   if (order.status !== "accepted") return res.status(409).json({ error: "Order must be accepted (and not yet picked up) to be marked ready" });
 
-  if (!order.ready_at) await db("orders").where({ id }).update({ ready_at: new Date() });
+  if (!order.ready_at) {
+    await db("orders").where({ id }).update({ ready_at: new Date() });
+    await kitchenStaff.logAction(req.auth, id, "ready");
+  }
   // Re-read so the response is exactly what's stored (TIMESTAMP columns keep
   // whole seconds) — otherwise the first call and every later one would differ.
   const { ready_at } = await db("orders").where({ id }).select("ready_at").first();
@@ -677,6 +684,7 @@ async function rejectOrder(req, res) {
     // (its per-kitchen price, else the dish default) and the payable recomputed. Only ever while the order is still 'placed'.
     await restaurantPayable.repriceForKitchen(db, id, nextCandidate.restaurant.id);
     notifyRestaurantIfVisible(order);
+    await kitchenStaff.logAction(req.auth, id, "rejected");
     return res.json({ message: "Order reassigned to next available restaurant", reassigned: true });
   }
 
@@ -690,6 +698,7 @@ async function rejectOrder(req, res) {
     }
     await trx("coupon_redemptions").where({ order_id: id }).delete();
   });
+  await kitchenStaff.logAction(req.auth, id, "rejected");
   notifyLater(() => orderPush.orderCancelledBySystem(id));
   res.json({ message: "No further restaurants available — order cancelled and refunded if paid", reassigned: false });
 }
@@ -961,7 +970,7 @@ async function getOrder(req, res) {
     .join("categories", "categories.id", "order_items.category_id")
     .where("order_items.order_id", id)
     .orderBy("order_items.id")
-    .select("order_items.*", db.raw("COALESCE(order_items.item_name, items.name) as name"), "categories.name as category_name")
+    .select("order_items.*", db.raw("COALESCE(order_items.item_name, items.name) as name"), "items.image_url", "categories.name as category_name") // image_url: the dish photo the menu shows
     .then((rows) => rows.map((r) => (type === "admin" ? presentLinePortion(r) : stripInternalLineFields(presentLinePortion(r)))));
   const categories = distinctCategories(items);
   const rider = order.rider_id ? await db("riders").where({ id: order.rider_id }).select("name", "phone").first() : null;
@@ -992,6 +1001,7 @@ async function getOrder(req, res) {
         ...riderArrival.visibleTo(order, type),
         ...(type === "rider" ? customerDetails.forRider(order, customer) : {}),
         ...(type === "customer" || type === "admin" ? customerDetails.forCustomer(order) : {}),
+        ...(type === "customer" || type === "admin" || type === "restaurant" ? customerDetails.noteOf(order) : {}), // the note to the kitchen: never the rider
       },
       type
     ), type),
@@ -1200,6 +1210,7 @@ async function reorder(req, res) {
   req.body = {
     items: originalItems.map((oi) => ({ item_id: oi.item_id, quantity: oi.quantity })),
     delivery_lat, delivery_lng, delivery_address, payment_method, ...detailFields,
+    special_instructions: req.body.special_instructions !== undefined ? req.body.special_instructions : original.special_instructions, // the same dishes: the same note to the kitchen
   };
   return placeOrder(req, res);
 }
@@ -1243,7 +1254,7 @@ async function listMyOrders(req, res) {
         .andWhere("order_items.status", "confirmed")
         .orderBy("order_items.id")
         .select(
-          "order_items.order_id", "order_items.item_id", "order_items.quantity", "order_items.category_id",
+          "order_items.order_id", "order_items.item_id", "order_items.quantity", "order_items.category_id", "items.image_url",
           "order_items.portion_value", "order_items.portion_unit",
           db.raw("COALESCE(order_items.item_name, items.name) as name"), "categories.name as category_name"
         )
@@ -1256,7 +1267,7 @@ async function listMyOrders(req, res) {
   const itemsByOrderId = {};
   for (const row of orderItemRows) {
     (itemsByOrderId[row.order_id] ||= []).push({
-      item_id: row.item_id, name: row.name, quantity: row.quantity,
+      item_id: row.item_id, name: row.name, quantity: row.quantity, image_url: row.image_url || null,
       portion_label: portionLabel(row.portion_value, row.portion_unit),
       category_id: row.category_id, category_name: row.category_name,
     });
@@ -1294,6 +1305,7 @@ async function listMyOrders(req, res) {
           ...riderArrival.visibleTo(o, type),
           ...(type === "rider" ? customerDetails.forRider(o, customerById[o.customer_id]) : {}),
           ...(type === "customer" ? customerDetails.forCustomer(o) : {}),
+          ...(type === "customer" || type === "restaurant" ? customerDetails.noteOf(o) : {}),
         },
         type
       ), type);

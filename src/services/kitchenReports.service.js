@@ -258,3 +258,38 @@ async function kitchenName(restaurantId) {
 module.exports = {
   isValidDate, addDays, eachDay, rangeFor, dailyFigures, summarise, salesReport, payoutSummary, payoutsPage, ledgerReport, settlementStatement, kitchenName, money,
 };
+
+/**
+ * The Business app's Home numbers (GET /restaurants/me/dashboard), today in IST against yesterday, built from the same day figures as
+ * Sales & Earnings. `by_status` counts the kitchen's visible orders PLACED today by where they are now. Money (`earnings`, the vendor-cost
+ * payable, day-level like the Sales screen) is returned only when `includeMoney` is true: staff without the "payouts" permission never get it.
+ * `vs_yesterday_percent` is null when yesterday was zero (nothing to compare with).
+ */
+async function dashboard(restaurantId, { includeMoney }, now = new Date()) {
+  const today = dayKey(now);
+  const yesterday = addDays(today, -1);
+  const [days, active] = await Promise.all([
+    dailyFigures(restaurantId, yesterday, today),
+    db("orders as o").where("o.restaurant_id", restaurantId).where("o.created_at", ">=", instants(today, today).from).modify(visibleToKitchen).modify(notAbandoned)
+      .select("o.status").count({ n: "*" }).groupBy("o.status"),
+  ]);
+  const [y, t] = days;
+  const byStatus = { placed: 0, accepted: 0, picked_up: 0, on_the_way: 0, delivered: 0, cancelled: 0 };
+  for (const r of active) if (byStatus[r.status] !== undefined) byStatus[r.status] = Number(r.n);
+  const { n: waiting } = (await db("orders as o").where({ "o.restaurant_id": restaurantId, "o.status": "placed" }).modify(visibleToKitchen).modify(notAbandoned).count({ n: "*" }).first()) || { n: 0 };
+  const pct = (now_, before) => (before > 0 ? Math.round(((now_ - before) / before) * 1000) / 10 : null);
+  const figures = (d) => ({
+    orders_received: d.orders_received, orders_completed: d.orders_completed, orders_cancelled: d.orders_cancelled,
+    ...(includeMoney ? { earnings: d.earnings, gross_sales: d.gross_sales } : {}),
+  });
+  return {
+    date: today, waiting_orders: Number(waiting), by_status: byStatus,
+    today: figures(t), yesterday: figures(y),
+    vs_yesterday_percent: {
+      orders_received: pct(t.orders_received, y.orders_received), orders_completed: pct(t.orders_completed, y.orders_completed),
+      ...(includeMoney ? { earnings: pct(t.earnings, y.earnings) } : {}),
+    },
+  };
+}
+
+module.exports.dashboard = dashboard;

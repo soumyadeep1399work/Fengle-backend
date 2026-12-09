@@ -30,6 +30,6 @@ function parseImage(req, res, next) {
   });
 }
 
-router.post("/image", requireAuth(["restaurant", "admin"]), requireRole("super_admin", "ops"), parseImage, uploads.uploadImage);
+router.post("/image", requireAuth(["restaurant", "admin"], { permission: "menu" }), requireRole("super_admin", "ops"), parseImage, uploads.uploadImage);
 
 module.exports = router;

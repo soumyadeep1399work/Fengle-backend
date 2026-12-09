@@ -8,6 +8,8 @@ const INTERNAL_ORDER_FIELDS = [
   "rider_notified_at", "rider_acknowledged_at", "rider_reminders_sent", "rider_last_reminder_at",
   // The customer's delivery details: the customer and admin see them, a rider only after pickup, a kitchen never (services/customerDetails.service.js).
   "delivery_building", "delivery_landmark", "delivery_instructions",
+  // The customer's note to the kitchen: customer, kitchen and admin get it back through customerDetails.noteOf; a rider never does.
+  "special_instructions",
   // Arrival detail: admin-only. Riders get the two times and kitchens `rider_arrived_at` through riderArrival.visibleTo on the reads.
   ...["reached_restaurant", "reached_customer"].flatMap((p) => ["at", "lat", "lng", "accuracy_m", "distance_m", "manual"].map((c) => `${p}_${c}`)),
 ];

@@ -14,6 +14,7 @@ const DEFAULT_NOTIFICATION_PREFS = { order_updates: true, promotions: true };
 async function registerDevice(req, res) {
   const { token, platform } = req.body;
   const { type: ownerType, id: ownerId } = req.auth;
+  const staffId = ownerType === "restaurant" && req.auth.staff_id ? Number(req.auth.staff_id) : null; // a kitchen staff member's phone belongs to THEM
   if (!token || typeof token !== "string" || token.length > 255 || !["android", "ios"].includes(platform)) {
     return res.status(400).json({ error: "token and platform ('android'|'ios') are required" });
   }
@@ -25,9 +26,9 @@ async function registerDevice(req, res) {
 
   const existing = await db("device_tokens").where({ owner_type: ownerType, owner_id: ownerId, token }).first();
   if (existing) {
-    await db("device_tokens").where({ id: existing.id }).update({ platform });
+    await db("device_tokens").where({ id: existing.id }).update({ platform, staff_id: staffId }); // the phone now belongs to whoever is signed in on it (owner = null)
   } else {
-    await db("device_tokens").insert({ owner_type: ownerType, owner_id: ownerId, token, platform });
+    await db("device_tokens").insert({ owner_type: ownerType, owner_id: ownerId, token, platform, staff_id: staffId });
   }
   res.status(201).json({ message: "Device registered" });
 }

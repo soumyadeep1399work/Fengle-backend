@@ -16,6 +16,8 @@ router.get("/:id", requireAuth(["admin"]), restaurantController.getRestaurantDet
 router.patch("/:id", requireAuth(["admin"]), staff, restaurantController.updateRestaurant);
 router.post("/:id/categories", requireAuth(["admin"]), staff, restaurantController.addRestaurantCategory);
 router.delete("/:id/categories/:categoryId", requireAuth(["admin"]), staff, restaurantController.removeRestaurantCategory);
+// The people the owner added to a kitchen (read-only; every admin role). Also returned as `staff` on GET /:id.
+router.get("/:id/staff", requireAuth(["admin"]), restaurantController.listStaffForAdmin);
 router.get("/:id/agreement-selfie", requireAuth(["admin"]), restaurantController.getRestaurantAgreementSelfie);
 router.post("/:id/verification", requireAuth(["admin"]), staff, restaurantController.reviewRestaurantVerification);
 // A kitchen's menu on the admin kitchen page: read = every admin role; on/off + the per-kitchen price Fengle pays = super_admin + ops.
