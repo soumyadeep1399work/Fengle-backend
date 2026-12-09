@@ -91,7 +91,7 @@ async function record(order, kind, value) {
     const radius = customerRadiusMeters();
     if (distance === null) return { status: 409, code: "location_required", error: "Your location is needed to confirm you reached the customer. Turn on location; this is recorded automatically when you arrive." };
     if (value.accuracy_m !== null && value.accuracy_m > MAX_ACCURACY_M) return { status: 409, code: "location_not_accurate", error: "Your GPS is not accurate enough yet. Wait a moment outside; arrival is recorded automatically." };
-    if (distance > radius) return { status: 409, code: "not_at_customer", distance_m: distance, error: `You are about ${Math.max(10, Math.round(distance / 10) * 10)} m from the customer's location. Arrival is recorded automatically when you are within ${radius} m.` };
+    if (distance > radius) return { status: 409, code: "not_at_customer", distance_m: distance, error: `You are ${distance} m from the customer's location. Arrival is recorded automatically when you are within ${radius} m, so move ${Math.max(1, distance - radius)} m closer.` };
     return stamp(order, prefix, kind, value, distance, false);
   }
 
